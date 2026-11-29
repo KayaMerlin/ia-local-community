@@ -1,0 +1,34 @@
+name: Community CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Audit publication tree (exclude checkout metadata)
+        run: python tools/ci_audit.py
+      - name: Install optional PDF support
+        run: python -m pip install --require-hashes -r locks/pdf.txt
+      - name: Unit and offline PDF integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate benchmark inputs
+        run: python tests/chat-benchmark-qwen35/run_chat_benchmark.py --validate-only

@@ -1,0 +1,2 @@
+# Audit reference only. The v0.1.0 narration launcher is disabled.
+chatterbox-tts==0.1.7

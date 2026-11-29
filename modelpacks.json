@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "packs": {
+    "sd15-base": {
+      "experimental": false,
+      "recommended_vram_mib": 6144,
+      "recommended_ram_mib": 8192,
+      "components": ["ComfyUI"],
+      "license": "CreativeML Open RAIL-M",
+      "license_url": "https://huggingface.co/Comfy-Org/stable-diffusion-1.5",
+      "assets": [
+        ["Comfy-Org/stable-diffusion-1.5", "9cfd069101959ca3828bf9c04a4419870832b74f", "v1-5-pruned-emaonly-fp16.safetensors", "checkpoints", 2132696762, "e9476a13728cd75d8279f6ec8bad753a66a1957ca375a1464dc63b37db6e3916"]
+      ]
+    },
+    "sdxl-base": {
+      "experimental": false,
+      "recommended_vram_mib": 8192,
+      "recommended_ram_mib": 16384,
+      "components": ["ComfyUI"],
+      "license": "CreativeML Open RAIL++-M",
+      "license_url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md",
+      "assets": [
+        ["stabilityai/stable-diffusion-xl-base-1.0", "462165984030d82259a11f4367a4eed129e94a7b", "sd_xl_base_1.0.safetensors", "checkpoints", 6938078334, "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b"]
+      ]
+    },
+    "minimax-h3-singularity-v2-q3": {
+      "experimental": true,
+      "recommended_vram_mib": 12288,
+      "recommended_ram_mib": 32768,
+      "components": ["ComfyUI with MiniMax H3 native nodes", "ComfyUI-GGUF compatible with the exact H3 checkpoint"],
+      "license": "MiniMax H3 Community License (territorial and use restrictions)",
+      "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+      "assets": [
+        ["Abiray/Minimax-h3-Singularity-V2-Pruned-GGUF", "8aaf218af910b07133599851934d0540cd7cbf02", "Minimax-h3-Singularity-ref2va-v2-Pruned-Q3_K_M.gguf", "diffusion_models", 8902845536, "8eab4ef83ac01c1a0cd545f865445fb930e57429d320393960af432eefcc911e"],
+        ["Comfy-Org/MiniMax-H3", "4b53a35191437de05370da548e59aeabe2a5a09a", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "text_encoders", 15687142551, "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"],
+        ["Comfy-Org/MiniMax-H3", "4b53a35191437de05370da548e59aeabe2a5a09a", "vae/minimax_h3_audio_vae_fp32.safetensors", "vae", 605254808, "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"],
+        ["Comfy-Org/MiniMax-H3", "4b53a35191437de05370da548e59aeabe2a5a09a", "vae/minimax_h3_video_vae_fp16.safetensors", "vae", 5207808496, "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522"]
+      ]
+    }
+  }
+}

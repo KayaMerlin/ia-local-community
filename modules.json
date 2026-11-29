@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "entrypoint": "community.py",
+  "python": "3.11 or 3.12 recommended for optional packages",
+  "modules": {
+    "coding": {"commands": ["code"], "external": ["OpenCode", "Ollama"], "model": "user-installed model with tools"},
+    "images": {"commands": ["image"], "external": ["ComfyUI"], "packs": ["sd15-base", "sdxl-base"]},
+    "audio_video": {"commands": ["video-smoke"], "external": ["ComfyUI", "compatible ComfyUI-GGUF"], "packs": ["minimax-h3-singularity-v2-q3"], "experimental": true},
+    "transcription": {"commands": ["transcribe"], "requirements": "requirements-stt.txt", "model": "Faster-Whisper model selected at runtime"},
+    "narration": {"commands": ["narrate"], "status": "experimental_on_hold", "audit_requirements": "requirements-voice.txt", "external": ["Tk"], "model": "Chatterbox Multilingual upstream"},
+    "voice_conversion": {"commands": ["url voice-conversion"], "external": ["compatible local voice conversion service"]},
+    "automation": {"commands": ["automation"], "external": ["n8n", "user-created webhook"]},
+    "pdf": {"commands": ["pdf-merge"], "requirements": "requirements-pdf.txt", "optional_external": ["Stirling PDF"]},
+    "benchmarks": {"commands": ["tests/mini-codex-benchmark4-base/run_tests.py", "tests/mini-codex-benchmark5-base/run_tests.py", "tests/chat-benchmark-qwen35/run_chat_benchmark.py"], "optional_external": ["Ollama"]}
+  }
+}
