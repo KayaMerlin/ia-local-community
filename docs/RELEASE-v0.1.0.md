@@ -13,4 +13,4 @@ The first source release provides a modular CLI for local AI workflows. Install 
 
 MiniMax H3 and the Tk demonstration are experimental. Narration is on hold due to dependency advisories. SDXL, real-time voice conversion, n8n, and Stirling PDF are outside the verified baseline. The project makes no support claim for 6 GB GPUs.
 
-Start with the [README](../README.en.md), review the [integration matrix](INTEGRATIONS.md), and see [measured results](VALIDATION.md). Original code and documentation are MIT-licensed. [Third-party components and weights](../THIRD-PARTY.md) retain their own terms and are installed separately.
+Start with the [README](../README.md), review the [integration matrix](INTEGRATIONS.md), and see [measured results](VALIDATION.md). Original code and documentation are MIT-licensed. [Third-party components and weights](../THIRD-PARTY.md) retain their own terms and are installed separately.

@@ -1,4 +1,4 @@
-# Validação / Validation — v0.1.0 candidate
+# Validação / Validation — v0.1.0
 
 This page reports measured runs on Windows, NVIDIA RTX 3060 Ti, 8192 MiB VRAM, 16305 MiB usable RAM, NVIDIA driver 616.92 and Python 3.11.15. A single machine and a single sample provide a smoke test, not a compatibility matrix. / Os dados abaixo são de uma única máquina e de amostras curtas.
 
