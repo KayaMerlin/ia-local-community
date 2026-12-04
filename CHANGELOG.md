@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.0
+
+- **VRAM Relay Mode & Multi-Backend LLM (`llm_client.py`):** Ollama + OpenAI-compatible loopback server support (`IA_OPENAI_URL` for `llama-server`/LM Studio/vLLM), automatic Ollama ↔ ComfyUI VRAM handoff (`--relay-vram`), local Chat tab, and Prompt Enhancer (`enhance-prompt` / `✨ Melhorar`).
+- **Live ComfyUI WebSocket Progress (`comfy_ws.py`):** zero-dependency loopback RFC 6455 WebSocket client streaming live sampling step progress with transparent `/history` fallback.
+- **LoRA Chaining, Identity Anchor Continuity & Flux/GGUF (`community.py`):** `--lora`, `--anchor-first` / `--anchor-image` / `--anchor-interval` for drift-free continuous Img2Img series, and `flux-image` (`DualCLIPLoader`, `FluxGuidance`, `EmptySD3LatentImage`).
+- **ComfyUI API Workflow Importer (`workflows.py`):** import any ComfyUI API `.json`, auto-extract editable inputs, apply overrides, preflight, and execute via CLI (`community.py workflow`) or Web Studio.
+- **Persistent SQLite History & Offline Document Q&A (`history_store.py`):** external SQLite generation catalog with clone/compare + pure-stdlib BM25 offline RAG (`community.py docs-qa`).
+- **Advisory-Free Lightweight TTS & Pipelines (`tts_local.py`, `pipelines.py`):** optional Piper ONNX / `espeak-ng` / Windows SAPI WAV narration + FFmpeg MP4 mux (`community.py speak`) and composable `storyboard-to-video` / `audio-to-summary` / JSON recipes (`community.py pipeline`).
+- **Web Studio v0.3.0 (`web_ui.py`):** 7-tab bilingual PT-BR/EN studio integrating Chat, Prompt Enhancer, LoRA & Flux, live WebSocket step bar, Workflow Importer, Pipelines, Offline Docs Q&A, TTS, and SQLite History/Compare.
+
 ## v0.2.0
 
 - **Local Web Studio & upgraded Tk helper (`web_ui.py`, `demo_gui.py`):** zero-dependency loopback `127.0.0.1` Web UI with CSRF session token, PT-BR/EN i18n, live GPU/service dashboard, ComfyUI interrupt/queue bar, API model downloader + pack SHA-256 verifier, continuous image gallery with 1-click Img2Img/Video promotion, video preflight/player, and offline Tools tab. / Web Studio local sem dependências extras, bilíngue PT-BR/EN, com token CSRF, painel multi-GPU, controle de fila/interrupção do ComfyUI, download via API, galeria contínua com promoção 1-clique para Img2Img/Vídeo e aba Ferramentas.

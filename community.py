@@ -1,4 +1,4 @@
-"""Local entry point for independent services, multi-GPU optimization, continuous images, and video."""
+"""Local entry point for independent services, multi-GPU optimization, continuous images, video, LLM, TTS, and pipelines."""
 from __future__ import annotations
 
 import argparse
@@ -19,14 +19,20 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
+import comfy_ws
 import hardware
+import history_store
+import llm_client
 import model_registry
 import modelpacks
+import tts_local
+import workflows
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ENDPOINTS = {
     "ollama": ("IA_OLLAMA_URL", "http://127.0.0.1:11434", "/api/version"),
+    "openai-llm": ("IA_OPENAI_URL", "http://127.0.0.1:8081", "/v1/models"),
     "images": ("IA_COMFYUI_URL", "http://127.0.0.1:8188", "/system_stats"),
     "automation": ("IA_N8N_URL", "http://127.0.0.1:5678", "/healthz"),
     "pdf": ("IA_PDF_URL", "http://127.0.0.1:8080", "/"),
@@ -161,6 +167,38 @@ def align_frame_grid(frames: int, modulus: int, remainder: int, minimum: int, ma
     return value
 
 
+def parse_lora_spec(spec: str) -> dict[str, Any]:
+    """Parse 'name.safetensors[:strength_model[:strength_clip]]' into a validated LoRA dict."""
+    parts = spec.split(":")
+    if len(parts) > 3 or not parts[0].strip():
+        raise ValueError(f"Invalid LoRA specification: {spec}. Expected name.safetensors[:strength[:clip_strength]].")
+    name = _validate_weight_name(parts[0].strip(), (".safetensors",), "LoRA")
+    sm = float(parts[1]) if len(parts) >= 2 and parts[1].strip() else 0.8
+    sc = float(parts[2]) if len(parts) == 3 and parts[2].strip() else sm
+    if not (-5.0 <= sm <= 5.0 and -5.0 <= sc <= 5.0):
+        raise ValueError("LoRA strengths must be between -5.0 and 5.0.")
+    return {"name": name, "strength_model": sm, "strength_clip": sc}
+
+
+def _normalize_loras(loras: list[dict[str, Any] | str] | None) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for item in loras or []:
+        if isinstance(item, str):
+            result.append(parse_lora_spec(item))
+        elif isinstance(item, dict):
+            name = _validate_weight_name(str(item.get("name") or "").strip(), (".safetensors",), "LoRA")
+            sm = float(item.get("strength_model", 0.8))
+            sc = float(item.get("strength_clip", sm))
+            if not (-5.0 <= sm <= 5.0 and -5.0 <= sc <= 5.0):
+                raise ValueError("LoRA strengths must be between -5.0 and 5.0.")
+            result.append({"name": name, "strength_model": sm, "strength_clip": sc})
+        else:
+            raise ValueError("Each LoRA must be a string or dict.")
+    if len(result) > 6:
+        raise ValueError("At most 6 chained LoRAs are supported per graph.")
+    return result
+
+
 def image_graph(
     checkpoint: str,
     prompt: str,
@@ -179,6 +217,7 @@ def image_graph(
     tile_size: int = 512,
     init_image: str | None = None,
     denoise: float = 1,
+    loras: list[dict[str, Any] | str] | None = None,
     filename_prefix: str = "community",
 ) -> dict[str, Any]:
     if not checkpoint or any(c in checkpoint for c in "\\:\x00") or checkpoint.startswith("/") or ".." in PurePosixPath(checkpoint).parts or not checkpoint.endswith(".safetensors"):
@@ -213,11 +252,27 @@ def image_graph(
     if not re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", filename_prefix) or ".." in filename_prefix:
         raise ValueError("Invalid filename prefix.")
 
+    parsed_loras = _normalize_loras(loras)
     graph: dict[str, Any] = {
         "1": _node("CheckpointLoaderSimple", ckpt_name=checkpoint),
-        "2": _node("CLIPTextEncode", clip=["1", 1], text=prompt),
-        "3": _node("CLIPTextEncode", clip=["1", 1], text=negative),
     }
+    model_ref: list[Any] = ["1", 0]
+    clip_ref: list[Any] = ["1", 1]
+    for idx, lora in enumerate(parsed_loras, start=1):
+        lid = f"lora_{idx}"
+        graph[lid] = _node(
+            "LoraLoader",
+            model=model_ref,
+            clip=clip_ref,
+            lora_name=lora["name"],
+            strength_model=lora["strength_model"],
+            strength_clip=lora["strength_clip"],
+        )
+        model_ref = [lid, 0]
+        clip_ref = [lid, 1]
+
+    graph["2"] = _node("CLIPTextEncode", clip=clip_ref, text=prompt)
+    graph["3"] = _node("CLIPTextEncode", clip=clip_ref, text=negative)
 
     if init_image is not None:
         _validate_reference_filename(init_image)
@@ -229,7 +284,7 @@ def image_graph(
 
     graph["5"] = _node(
         "KSampler",
-        model=["1", 0],
+        model=model_ref,
         positive=["2", 0],
         negative=["3", 0],
         latent_image=["4", 0],
@@ -256,6 +311,95 @@ def image_graph(
         graph["6"] = _node("VAEDecode", samples=["5", 0], vae=["1", 2])
 
     graph["7"] = _node("SaveImage", images=["6", 0], filename_prefix=filename_prefix)
+    return graph
+
+
+def flux_image_graph(
+    unet_name: str,
+    prompt: str,
+    seed: int,
+    *,
+    clip_name1: str = "clip_l.safetensors",
+    clip_name2: str = "t5xxl_fp8_e4m3fn_scaled.safetensors",
+    vae_name: str = "ae.safetensors",
+    loader: str = "unet",
+    clip_type: str = "flux",
+    clip_device: str = "cpu",
+    width: int = 1024,
+    height: int = 1024,
+    steps: int = 20,
+    guidance: float = 3.5,
+    sampler: str = "euler",
+    scheduler: str = "simple",
+    batch_size: int = 1,
+    tiled_vae: bool = True,
+    loras: list[dict[str, Any] | str] | None = None,
+    filename_prefix: str = "community-flux",
+) -> dict[str, Any]:
+    """Native ComfyUI Flux / SD3.5 GGUF or FP8 image workflow (fits 6-12 GB with GGUF + CPU CLIP offload)."""
+    if not prompt.strip() or not 0 <= seed < 2**64:
+        raise ValueError("Invalid Flux prompt or seed.")
+    if loader not in {"unet", "gguf"}:
+        raise ValueError("Loader must be 'unet' or 'gguf'.")
+    if clip_type not in {"flux", "sd3"}:
+        raise ValueError("clip_type must be 'flux' or 'sd3'.")
+    if clip_device not in {"default", "cpu"}:
+        raise ValueError("clip_device must be 'default' or 'cpu'.")
+    if sampler not in SAFE_SAMPLERS or scheduler not in SAFE_SCHEDULERS:
+        raise ValueError("Unsupported sampler or scheduler.")
+    if not 1 <= steps <= 100:
+        raise ValueError("Steps must be between 1 and 100.")
+    if not 0.0 <= float(guidance) <= 30.0:
+        raise ValueError("Guidance must be between 0.0 and 30.0.")
+
+    _validate_weight_name(unet_name, (".gguf",) if loader == "gguf" else (".safetensors",), "Flux diffusion model")
+    _validate_weight_name(clip_name1, (".safetensors", ".gguf"), "CLIP 1")
+    _validate_weight_name(clip_name2, (".safetensors", ".gguf"), "CLIP 2")
+    _validate_weight_name(vae_name, (".safetensors",), "Flux VAE")
+
+    w = align_multiple(width, 16, 256, 2048)
+    h = align_multiple(height, 16, 256, 2048)
+    parsed_loras = _normalize_loras(loras)
+
+    model_loader = (
+        _node("UnetLoaderGGUF", unet_name=unet_name)
+        if loader == "gguf"
+        else _node("UNETLoader", unet_name=unet_name, weight_dtype="default")
+    )
+    graph: dict[str, Any] = {
+        "1": model_loader,
+        "2": _node("DualCLIPLoader", clip_name1=clip_name1, clip_name2=clip_name2, type=clip_type, device=clip_device),
+        "3": _node("VAELoader", vae_name=vae_name),
+    }
+    model_ref: list[Any] = ["1", 0]
+    for idx, lora in enumerate(parsed_loras, start=1):
+        lid = f"lora_{idx}"
+        graph[lid] = _node("LoraLoaderModelOnly", model=model_ref, lora_name=lora["name"], strength_model=lora["strength_model"])
+        model_ref = [lid, 0]
+
+    graph["4"] = _node("CLIPTextEncode", clip=["2", 0], text=prompt.strip())
+    graph["5"] = _node("FluxGuidance", conditioning=["4", 0], guidance=float(guidance))
+    graph["6"] = _node("CLIPTextEncode", clip=["2", 0], text="")
+    graph["7"] = _node("EmptySD3LatentImage", width=w, height=h, batch_size=max(1, min(int(batch_size), 4)))
+    graph["8"] = _node(
+        "KSampler",
+        model=model_ref,
+        positive=["5", 0],
+        negative=["6", 0],
+        latent_image=["7", 0],
+        seed=seed,
+        steps=steps,
+        cfg=1.0,
+        sampler_name=sampler,
+        scheduler=scheduler,
+        denoise=1.0,
+    )
+    graph["9"] = (
+        _node("VAEDecodeTiled", samples=["8", 0], vae=["3", 0], tile_size=512, overlap=64, temporal_size=64, temporal_overlap=8)
+        if tiled_vae
+        else _node("VAEDecode", samples=["8", 0], vae=["3", 0])
+    )
+    graph["10"] = _node("SaveImage", images=["9", 0], filename_prefix=filename_prefix)
     return graph
 
 
@@ -355,7 +499,6 @@ def video_graph(
     if reference is not None:
         _validate_reference_filename(reference)
         graph["15"] = _node("LoadImage", image=reference)
-        # ComfyUI V3 io.Autogrow("ref_images", prefix="ref_image_") expects dotted key "ref_images.ref_image_0".
         graph["5"]["inputs"]["ref_images.ref_image_0"] = ["15", 0]
     return graph
 
@@ -764,11 +907,12 @@ def _extract_combo_options(info: dict[str, Any], field: str) -> list[str] | None
 
 
 def list_comfyui_models() -> dict[str, list[str]]:
-    """Query ComfyUI /object_info to list installed checkpoints, diffusion models, text encoders, and VAEs."""
+    """Query ComfyUI /object_info to list installed checkpoints, diffusion models, LoRAs, text encoders, and VAEs."""
     mapping = {
         "checkpoints": ("CheckpointLoaderSimple", "ckpt_name"),
         "diffusion_models": ("UNETLoader", "unet_name"),
         "gguf_models": ("UnetLoaderGGUF", "unet_name"),
+        "loras": ("LoraLoader", "lora_name"),
         "text_encoders": ("CLIPLoader", "clip_name"),
         "vae": ("VAELoader", "vae_name"),
     }
@@ -790,13 +934,16 @@ def preflight_comfyui_graph(graph: dict[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
     seen_classes: dict[str, dict[str, Any] | None] = {}
 
-    weight_fields = {
-        "CheckpointLoaderSimple": "ckpt_name",
-        "UNETLoader": "unet_name",
-        "UnetLoaderGGUF": "unet_name",
-        "CLIPLoader": "clip_name",
-        "VAELoader": "vae_name",
-        "LoadImage": "image",
+    weight_fields: dict[str, tuple[str, ...]] = {
+        "CheckpointLoaderSimple": ("ckpt_name",),
+        "UNETLoader": ("unet_name",),
+        "UnetLoaderGGUF": ("unet_name",),
+        "LoraLoader": ("lora_name",),
+        "LoraLoaderModelOnly": ("lora_name",),
+        "CLIPLoader": ("clip_name",),
+        "DualCLIPLoader": ("clip_name1", "clip_name2"),
+        "VAELoader": ("vae_name",),
+        "LoadImage": ("image",),
     }
 
     for node_id, spec in graph.items():
@@ -813,23 +960,22 @@ def preflight_comfyui_graph(graph: dict[str, Any]) -> dict[str, Any]:
                 missing_nodes.append(ctype)
             continue
 
-        field = weight_fields.get(ctype)
-        if field and field in spec.get("inputs", {}):
-            wanted = spec["inputs"][field]
-            if isinstance(wanted, str):
-                options = _extract_combo_options(node_info, field)
-                if options is not None and wanted not in options:
-                    # Also match normalized slash separators on Windows ComfyUI
-                    normalized = {opt.replace("\\", "/") for opt in options}
-                    if wanted.replace("\\", "/") not in normalized:
-                        missing_models.append({
-                            "node": node_id,
-                            "class_type": ctype,
-                            "field": field,
-                            "requested": wanted,
-                            "available_count": len(options),
-                            "sample_available": options[:5],
-                        })
+        for field in weight_fields.get(ctype, ()):
+            if field in spec.get("inputs", {}):
+                wanted = spec["inputs"][field]
+                if isinstance(wanted, str):
+                    options = _extract_combo_options(node_info, field)
+                    if options is not None and wanted not in options:
+                        normalized = {opt.replace("\\", "/") for opt in options}
+                        if wanted.replace("\\", "/") not in normalized:
+                            missing_models.append({
+                                "node": node_id,
+                                "class_type": ctype,
+                                "field": field,
+                                "requested": wanted,
+                                "available_count": len(options),
+                                "sample_available": options[:5],
+                            })
 
         if ctype == "UnetLoaderGGUF":
             uname = str(spec.get("inputs", {}).get("unet_name", ""))
@@ -877,7 +1023,6 @@ def _effective_gpu_free_bytes(stats: dict[str, Any]) -> tuple[int, bool]:
         vram_free = int(item.get("vram_free", 0) or 0)
         torch_free = int(item.get("torch_vram_free", 0) or 0)
         vram_total = int(item.get("vram_total", 0) or 0)
-        # Reclaimable PyTorch allocator cache prevents false failures on Image #2+
         effective = vram_free + torch_free
         if vram_total > 0:
             effective = min(vram_total, effective)
@@ -893,6 +1038,8 @@ def submit(
     wait_queue: bool = False,
     free_vram_before: bool = False,
     unload_models_before: bool = False,
+    relay_vram: bool = False,
+    client_id: str | None = None,
     queue_timeout: int = 600,
 ) -> str:
     with submission_lock():
@@ -902,6 +1049,9 @@ def submit(
             queue = read_json("images", "/queue")
             if queue["queue_running"] or queue["queue_pending"]:
                 raise ValueError("ComfyUI is busy. Run one generation at a time (or pass --wait-queue).")
+
+        if relay_vram:
+            llm_client.unload_ollama_models()
 
         if free_vram_before or unload_models_before:
             try:
@@ -917,20 +1067,34 @@ def submit(
             free_mib = gpu_free // 1024**2
             raise ValueError(
                 f"VRAM below the preflight target ({free_mib} MiB free < {minimum_free_mib} MiB target). "
-                "Try --free-vram, --tiled-vae, ComfyUI --lowvram, or --allow-low-memory. See docs/HARDWARE-GUIDE.md."
+                "Try --relay-vram, --free-vram, --tiled-vae, ComfyUI --lowvram, or --allow-low-memory. See docs/HARDWARE-GUIDE.md."
             )
-        return read_json("images", "/prompt", {"prompt": graph})["prompt_id"]
+        payload: dict[str, Any] = {"prompt": graph}
+        if client_id:
+            payload["client_id"] = client_id
+        return read_json("images", "/prompt", payload)["prompt_id"]
 
 
 def wait_for_job(
     prompt_id: str,
     timeout: int = 1800,
     poll_interval: float = 1.5,
+    *,
+    client_id: str | None = None,
+    step_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Poll ComfyUI /history/{prompt_id} until finished and extract saved images/videos or exact error."""
+    """Wait via optional ComfyUI WebSocket step stream + /history/{prompt_id} and extract outputs or exact error."""
     if not re.fullmatch(r"[a-zA-Z0-9-]+", prompt_id):
         raise ValueError("Invalid ComfyUI job ID.")
     started = time.monotonic()
+
+    if client_id and step_cb is not None:
+        try:
+            comfy_ws.watch_prompt_ws(endpoint("images"), client_id, prompt_id, progress_cb=step_cb, timeout=timeout)
+        except (OSError, EOFError, ValueError):
+            # Fall back transparently to /history polling when WebSocket is unavailable
+            pass
+
     while time.monotonic() - started < timeout:
         history = read_json("images", f"/history/{prompt_id}").get(prompt_id)
         if history is not None:
@@ -991,16 +1155,23 @@ def generate_images(
     init_image: str | None = None,
     denoise: float = 0.55,
     chain: bool = False,
+    anchor_image: str | None = None,
+    anchor_first: bool = False,
+    anchor_interval: int = 3,
+    loras: list[dict[str, Any] | str] | None = None,
     allow_low_memory: bool = False,
     free_vram_between: bool = True,
+    relay_vram: bool = False,
     wait_queue: bool = True,
     wait_result: bool = True,
     save_dir: Path | None = None,
     filename_prefix: str = "community",
     run_preflight: bool = False,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    step_cb: Callable[[dict[str, Any]], None] | None = None,
+    history: history_store.HistoryStore | None = None,
 ) -> list[dict[str, Any]]:
-    """Run single, continuous batch, or chained img2img image generation cleanly without VRAM/queue traps."""
+    """Run single, continuous batch, or anchored chained img2img generation cleanly without VRAM/queue traps."""
     if not prompts or not any(p.strip() for p in prompts):
         raise ValueError("Provide at least one non-empty prompt.")
     if not 1 <= count <= 100:
@@ -1015,11 +1186,21 @@ def generate_images(
 
     results: list[dict[str, Any]] = []
     current_init = init_image
+    active_anchor = anchor_image
+    interval = max(2, int(anchor_interval))
 
     for idx in range(count):
         prompt_text = prompts[idx] if idx < len(prompts) else prompts[-1]
         frame_seed = (seed + idx * seed_step) % (2**64)
-        use_denoise = denoise if current_init is not None else 1.0
+        # Re-anchor periodically in long chains to prevent identity/style drift
+        if chain and idx > 0 and active_anchor and (idx % interval == 0):
+            frame_init = active_anchor
+            source_tag = "anchor"
+        else:
+            frame_init = current_init
+            source_tag = init_image if idx == 0 else ("previous" if chain else None)
+
+        use_denoise = denoise if frame_init is not None else 1.0
         graph = image_graph(
             checkpoint,
             prompt_text,
@@ -1034,8 +1215,9 @@ def generate_images(
             scheduler=scheduler,
             batch_size=1 if chain else batch_size,
             tiled_vae=tiled_vae,
-            init_image=current_init,
+            init_image=frame_init,
             denoise=use_denoise,
+            loras=loras,
             filename_prefix=f"{filename_prefix}_{idx + 1:03d}" if count > 1 else filename_prefix,
         )
         if run_preflight and idx == 0:
@@ -1043,13 +1225,17 @@ def generate_images(
             if not check["ok"]:
                 raise ValueError(f"ComfyUI preflight failed: {json.dumps(check, ensure_ascii=False)}")
 
-        job_id = submit(
-            graph,
-            min_vram,
-            allow_low_memory,
-            wait_queue=wait_queue or count > 1,
-            free_vram_before=free_vram_between and (idx > 0 or count > 1),
-        )
+        cid = f"community-{uuid.uuid4().hex[:10]}" if step_cb is not None else None
+        submit_kwargs: dict[str, Any] = {
+            "wait_queue": wait_queue or count > 1,
+            "free_vram_before": free_vram_between and (idx > 0 or count > 1),
+        }
+        if relay_vram and idx == 0:
+            submit_kwargs["relay_vram"] = True
+        if cid:
+            submit_kwargs["client_id"] = cid
+
+        job_id = submit(graph, min_vram, allow_low_memory, **submit_kwargs)
         if not wait_result and count == 1 and not chain and save_dir is None:
             entry = {"index": idx + 1, "prompt_id": job_id, "seed": frame_seed, "status": "queued", "files": []}
             results.append(entry)
@@ -1057,7 +1243,11 @@ def generate_images(
                 progress_cb(entry)
             return results
 
-        done = wait_for_job(job_id)
+        wait_kwargs: dict[str, Any] = {}
+        if cid and step_cb is not None:
+            wait_kwargs["client_id"] = cid
+            wait_kwargs["step_cb"] = step_cb
+        done = wait_for_job(job_id, **wait_kwargs)
         if done["error"]:
             raise ValueError(done["error"])
         if not done["success"]:
@@ -1066,8 +1256,9 @@ def generate_images(
         saved_local: list[str] = []
         last_output_bytes: bytes | None = None
         last_output_name: str | None = None
+        need_blob = save_dir is not None or (chain and idx + 1 < count)
         for file_info in done["files"]:
-            if save_dir is not None or (chain and idx + 1 < count and last_output_bytes is None):
+            if need_blob and (save_dir is not None or last_output_bytes is None):
                 blob = fetch_comfyui_file(file_info["filename"], file_info["subfolder"], file_info["type"])
                 if last_output_bytes is None:
                     last_output_bytes = blob
@@ -1080,11 +1271,14 @@ def generate_images(
         if chain and idx + 1 < count:
             if last_output_bytes is None:
                 raise ValueError("Cannot continue img2img chain: previous frame returned no image.")
-            current_init = upload_image_to_comfyui(
+            uploaded_name = upload_image_to_comfyui(
                 last_output_bytes,
                 filename=f"chain_{idx + 1:03d}_{Path(last_output_name or 'frame.png').name}",
                 overwrite=True,
             )
+            current_init = uploaded_name
+            if idx == 0 and anchor_first and not active_anchor:
+                active_anchor = uploaded_name
 
         entry = {
             "index": idx + 1,
@@ -1095,9 +1289,28 @@ def generate_images(
             "seconds": done["seconds"],
             "files": done["files"],
             "saved_local": saved_local,
-            "chained_from": init_image if idx == 0 else ("previous" if chain else None),
+            "chained_from": source_tag,
         }
         results.append(entry)
+        if history is not None:
+            try:
+                history.record(
+                    "image",
+                    prompt_text,
+                    negative=negative,
+                    model=checkpoint,
+                    backend="comfyui-chain" if chain else "comfyui",
+                    seed=frame_seed,
+                    width=width,
+                    height=height,
+                    steps=steps,
+                    cfg=cfg,
+                    seconds=done["seconds"],
+                    files=done["files"],
+                    params={"sampler": sampler, "scheduler": scheduler, "denoise": use_denoise, "loras": loras or [], "tiled_vae": tiled_vae},
+                )
+            except Exception:
+                pass
         if progress_cb:
             progress_cb(entry)
     return results
@@ -1185,11 +1398,11 @@ def service_statuses() -> dict[str, dict[str, Any]]:
 
 
 def run_setup_wizard() -> int:
-    print("=== IA-Local-Community — Diagnóstico e Guia Rápido / Setup Check ===\n")
+    print(f"=== IA-Local-Community v{VERSION} — Diagnóstico e Guia Rápido / Setup Check ===\n")
     profile = hardware.build_profile()
     print(hardware.format_report(profile))
     print("\n--- Ferramentas e Serviços Locais / Local Tools & Services ---")
-    for executable in ("ollama", "opencode", "ffmpeg"):
+    for executable in ("ollama", "opencode", "ffmpeg", "piper"):
         print(f"  {executable:12}: {'OK' if shutil.which(executable) else 'ausente / optional'}")
     statuses = service_statuses()
     for service, info in statuses.items():
@@ -1210,7 +1423,7 @@ def run_setup_wizard() -> int:
         print("     python main.py " + " ".join(profile.comfyui_args))
     else:
         print("  2. ComfyUI online! Gere imagens ou séries contínuas:")
-        print("     python community.py image --checkpoint MODELO.safetensors --prompt \"Sua cena\" --count 4 --chain --wait")
+        print("     python community.py image --checkpoint auto --auto-gpu --prompt \"Sua cena\" --count 4 --chain --relay-vram --wait")
     print("  3. Abra a interface gráfica Web Studio (100% local em 127.0.0.1):")
     print("     python community.py ui --open")
     print("  4. Leia a documentação completa: docs/GUIA-COMPLETO.md (PT-BR) ou docs/USER-GUIDE.md (EN)")
@@ -1241,11 +1454,28 @@ def main(argv: list[str] | None = None) -> int:
     models_cmd = sub.add_parser("models", help="Search and download models via Hugging Face Hub API and Ollama API.")
     models_cmd.add_argument("args", nargs=argparse.REMAINDER)
 
+    chat_cmd = sub.add_parser("chat", help="Chat with a local loopback LLM (Ollama or OpenAI-compatible server).")
+    chat_cmd.add_argument("prompt")
+    chat_cmd.add_argument("--model")
+    chat_cmd.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    chat_cmd.add_argument("--system", default="")
+    chat_cmd.add_argument("--temperature", type=float, default=0.7)
+    chat_cmd.add_argument("--relay-vram", action="store_true", help="Free ComfyUI VRAM before LLM inference.")
+    chat_cmd.add_argument("--json", action="store_true")
+
+    enh_cmd = sub.add_parser("enhance-prompt", help="Expand a short idea into an optimized English image/video prompt.")
+    enh_cmd.add_argument("idea")
+    enh_cmd.add_argument("--mode", choices=["image", "video"], default="image")
+    enh_cmd.add_argument("--style", default="cinematic")
+    enh_cmd.add_argument("--model")
+    enh_cmd.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    enh_cmd.add_argument("--relay-vram", action="store_true")
+
     code = sub.add_parser("code", help="Start OpenCode in the selected project.")
     code.add_argument("project", type=Path)
     code.add_argument("--model", required=True)
 
-    image = sub.add_parser("image", help="Generate single, continuous batch, or chained img2img ComfyUI images.")
+    image = sub.add_parser("image", help="Generate single, continuous batch, or anchored chained img2img ComfyUI images.")
     image.add_argument("--checkpoint", default="auto", help="Installed .safetensors filename in ComfyUI (or 'auto').")
     image.add_argument("--prompt", help="Primary image prompt.")
     image.add_argument("--prompts-file", type=Path, help="Optional UTF-8 text file with one prompt per line for continuous generation.")
@@ -1260,21 +1490,59 @@ def main(argv: list[str] | None = None) -> int:
     image.add_argument("--sampler", default="euler", choices=sorted(SAFE_SAMPLERS))
     image.add_argument("--scheduler", default="normal", choices=sorted(SAFE_SCHEDULERS))
     image.add_argument("--batch-size", type=int, default=1)
+    image.add_argument("--lora", action="append", default=[], help="LoRA spec name.safetensors[:strength[:clip_strength]] (repeatable).")
     image.add_argument("--count", type=int, default=1, help="Generate N images continuously without queue/VRAM collisions.")
     image.add_argument("--chain", action="store_true", help="Img2Img continuity: feed each generated frame into the next frame.")
     image.add_argument("--init-image", help="Existing image filename in ComfyUI input directory for Img2Img.")
     image.add_argument("--upload-init", type=Path, help="Upload a local image file to ComfyUI as starting Img2Img frame.")
+    image.add_argument("--anchor-image", help="Optional ComfyUI input image re-injected periodically during long chains.")
+    image.add_argument("--anchor-first", action="store_true", help="Lock frame 1 as periodic identity anchor during --chain.")
+    image.add_argument("--anchor-interval", type=int, default=3, help="Re-anchor every N frames during --chain.")
     image.add_argument("--denoise", type=float, default=0.55, help="Denoise strength for Img2Img / --chain (0.05-1.0).")
     image.add_argument("--tiled-vae", action="store_true", help="Use VAEDecodeTiled to prevent OOM on 4-8 GB GPUs.")
     image.add_argument("--free-vram", action="store_true", help="Clear ComfyUI PyTorch cache before/between runs.")
-    image.add_argument("--auto-gpu", action="store_true", help="Apply detected GPU profile defaults (tiled VAE, free VRAM, resolution).")
+    image.add_argument("--relay-vram", action="store_true", help="Unload Ollama models from VRAM before ComfyUI starts.")
+    image.add_argument("--auto-gpu", action="store_true", help="Apply detected GPU profile defaults.")
     image.add_argument("--wait", action="store_true", help="Wait for completion and print generated output metadata.")
     image.add_argument("--wait-queue", action="store_true", help="Wait if ComfyUI is busy instead of aborting.")
     image.add_argument("--save-dir", type=Path, help="Download generated images into this local directory.")
     image.add_argument("--make-video", action="store_true", help="Assemble continuous frames (--count >= 2) into an MP4 via ComfyUI.")
     image.add_argument("--fps", type=int, default=8, help="FPS when --make-video is enabled.")
-    image.add_argument("--preflight", action="store_true", help="Validate ComfyUI nodes and checkpoint before submitting.")
+    image.add_argument("--preflight", action="store_true", help="Validate ComfyUI nodes and weights before submitting.")
     image.add_argument("--allow-low-memory", action="store_true")
+
+    flux = sub.add_parser("flux-image", help="Generate images with Flux / SD3.5 GGUF or FP8 via DualCLIPLoader.")
+    flux.add_argument("--unet", required=True, help="Flux/SD3.5 diffusion model (.safetensors or .gguf).")
+    flux.add_argument("--prompt", required=True)
+    flux.add_argument("--loader", choices=["unet", "gguf"], default="unet")
+    flux.add_argument("--clip1", default="clip_l.safetensors")
+    flux.add_argument("--clip2", default="t5xxl_fp8_e4m3fn_scaled.safetensors")
+    flux.add_argument("--vae", default="ae.safetensors")
+    flux.add_argument("--clip-type", choices=["flux", "sd3"], default="flux")
+    flux.add_argument("--clip-device", choices=["default", "cpu"], default="cpu")
+    flux.add_argument("--width", type=int, default=1024)
+    flux.add_argument("--height", type=int, default=1024)
+    flux.add_argument("--steps", type=int, default=20)
+    flux.add_argument("--guidance", type=float, default=3.5)
+    flux.add_argument("--seed", type=int, default=42)
+    flux.add_argument("--sampler", default="euler", choices=sorted(SAFE_SAMPLERS))
+    flux.add_argument("--scheduler", default="simple", choices=sorted(SAFE_SCHEDULERS))
+    flux.add_argument("--lora", action="append", default=[])
+    flux.add_argument("--tiled-vae", action="store_true", default=True)
+    flux.add_argument("--no-tiled-vae", dest="tiled_vae", action="store_false")
+    flux.add_argument("--relay-vram", action="store_true")
+    flux.add_argument("--preflight-only", action="store_true")
+    flux.add_argument("--allow-low-memory", action="store_true")
+    flux.add_argument("--wait", action="store_true")
+
+    wf = sub.add_parser("workflow", help="Inspect, preflight, or run any imported ComfyUI API-format JSON workflow.")
+    wf.add_argument("file", type=Path, help="Path to a ComfyUI API-format .json workflow.")
+    wf.add_argument("--inspect", action="store_true", help="Print editable parameters detected in the workflow.")
+    wf.add_argument("--preflight-only", action="store_true", help="Validate required ComfyUI nodes and models.")
+    wf.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="Override an editable workflow input.")
+    wf.add_argument("--relay-vram", action="store_true")
+    wf.add_argument("--allow-low-memory", action="store_true")
+    wf.add_argument("--wait", action="store_true")
 
     video = sub.add_parser("video", help="Generate local video with Wan 2.1, LTX-Video, MiniMax H3, or SD frame sequence.")
     video.add_argument("--backend", choices=["wan", "ltxv", "minimax-h3", "sequence"], default="wan")
@@ -1282,44 +1550,91 @@ def main(argv: list[str] | None = None) -> int:
     video.add_argument("--prompt", required=True)
     video.add_argument("--negative", default="blurry, low quality, distorted, watermark")
     video.add_argument("--seed", type=int, default=42)
-    video.add_argument("--width", type=int, help="Output width (aligned automatically for the chosen backend).")
-    video.add_argument("--height", type=int, help="Output height (aligned automatically for the chosen backend).")
-    video.add_argument("--frames", type=int, help="Frame count (aligned automatically to backend temporal grid).")
-    video.add_argument("--steps", type=int, help="Sampling steps.")
-    video.add_argument("--cfg", type=float, help="CFG guidance scale.")
-    video.add_argument("--fps", type=int, help="Output video FPS.")
+    video.add_argument("--width", type=int)
+    video.add_argument("--height", type=int)
+    video.add_argument("--frames", type=int)
+    video.add_argument("--steps", type=int)
+    video.add_argument("--cfg", type=float)
+    video.add_argument("--fps", type=int)
     video.add_argument("--sampler", choices=sorted(SAFE_SAMPLERS))
     video.add_argument("--scheduler", choices=sorted(SAFE_SCHEDULERS))
-    video.add_argument("--loader", choices=["unet", "gguf"], help="Weight loader for Wan / MiniMax H3.")
-    video.add_argument("--unet", help="Override diffusion model filename.")
-    video.add_argument("--checkpoint", help="Override checkpoint filename (LTX-Video or sequence backend).")
-    video.add_argument("--clip", help="Override text encoder filename.")
-    video.add_argument("--vae", help="Override VAE filename.")
-    video.add_argument("--clip-device", choices=["default", "cpu"], default="cpu", help="Keep text encoder on CPU to save VRAM.")
-    video.add_argument("--reference", help="Existing image filename in ComfyUI input directory.")
-    video.add_argument("--upload-reference", type=Path, help="Upload a local image to ComfyUI as reference/start frame.")
-    video.add_argument("--denoise", type=float, default=0.45, help="Frame-to-frame denoise for --backend sequence.")
-    video.add_argument("--tiled-vae", action="store_true", default=True, help="Use tiled VAE decoding (default on for lower VRAM).")
+    video.add_argument("--loader", choices=["unet", "gguf"])
+    video.add_argument("--unet")
+    video.add_argument("--checkpoint")
+    video.add_argument("--clip")
+    video.add_argument("--vae")
+    video.add_argument("--clip-device", choices=["default", "cpu"], default="cpu")
+    video.add_argument("--reference")
+    video.add_argument("--upload-reference", type=Path)
+    video.add_argument("--denoise", type=float, default=0.45)
+    video.add_argument("--tiled-vae", action="store_true", default=True)
     video.add_argument("--no-tiled-vae", dest="tiled_vae", action="store_false")
-    video.add_argument("--preflight-only", action="store_true", help="Inspect ComfyUI nodes/models and exit without generating.")
-    video.add_argument("--allow-experimental", action="store_true", help="Explicit opt-in required for experimental video backends.")
+    video.add_argument("--preflight-only", action="store_true")
+    video.add_argument("--allow-experimental", action="store_true")
     video.add_argument("--allow-low-memory", action="store_true")
     video.add_argument("--wait-queue", action="store_true")
     video.add_argument("--free-vram", action="store_true")
-    video.add_argument("--measure", action="store_true", help="Wait for output and report elapsed time and files.")
+    video.add_argument("--relay-vram", action="store_true", help="Unload Ollama VRAM before rendering video.")
+    video.add_argument("--measure", action="store_true")
 
     video_smoke = sub.add_parser("video-smoke", help="Queue a tiny experimental MiniMax H3 audio/video diagnostic clip.")
     video_smoke.add_argument("--prompt", required=True)
     video_smoke.add_argument("--seed", type=int, default=42)
-    video_smoke.add_argument("--reference", help="Existing image filename in ComfyUI input directory.")
-    video_smoke.add_argument("--upload-reference", type=Path, help="Upload a local image file to ComfyUI input directory.")
+    video_smoke.add_argument("--reference")
+    video_smoke.add_argument("--upload-reference", type=Path)
     video_smoke.add_argument("--loader", choices=["gguf", "unet"], default="gguf")
     video_smoke.add_argument("--unet", default="Minimax-h3-Singularity-ref2va-v2-Pruned-Q3_K_M.gguf")
     video_smoke.add_argument("--clip-device", choices=["default", "cpu"], default="default")
     video_smoke.add_argument("--tiled-vae", action="store_true")
     video_smoke.add_argument("--allow-experimental", action="store_true", required=True)
     video_smoke.add_argument("--allow-low-memory", action="store_true")
-    video_smoke.add_argument("--measure", action="store_true", help="Wait for output and report elapsed time.")
+    video_smoke.add_argument("--measure", action="store_true")
+
+    docs_qa = sub.add_parser("docs-qa", help="Ask grounded questions over local .txt/.md/.pdf files completely offline.")
+    docs_qa.add_argument("question")
+    docs_qa.add_argument("sources", nargs="+", type=Path)
+    docs_qa.add_argument("--model")
+    docs_qa.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    docs_qa.add_argument("--top-k", type=int, default=4)
+    docs_qa.add_argument("--relay-vram", action="store_true")
+    docs_qa.add_argument("--json", action="store_true")
+
+    speak = sub.add_parser("speak", help="Advisory-free lightweight local narration (Piper ONNX, espeak-ng, or Windows SAPI).")
+    speak.add_argument("text")
+    speak.add_argument("--output", type=Path, required=True, help="New output .wav path.")
+    speak.add_argument("--engine", choices=["auto", "piper", "espeak", "sapi"], default="auto")
+    speak.add_argument("--voice-model", type=Path, help="Path to external .onnx voice file (required for Piper).")
+    speak.add_argument("--language", default="pt-br")
+    speak.add_argument("--speed", type=float, default=1.0)
+    speak.add_argument("--mux-video", type=Path, help="Optional input MP4 to combine with generated WAV.")
+    speak.add_argument("--mux-output", type=Path, help="New output MP4 path when --mux-video is set.")
+
+    pipe = sub.add_parser("pipeline", help="Run saved JSON recipes or built-in local AI pipelines.")
+    pipe_sub = pipe.add_subparsers(dest="pipe_cmd", required=True)
+    p_run = pipe_sub.add_parser("run", help="Run a saved JSON pipeline recipe.")
+    p_run.add_argument("recipe", type=Path)
+    p_sb = pipe_sub.add_parser("storyboard-to-video", help="Idea -> LLM storyboard -> Chained Img2Img -> MP4.")
+    p_sb.add_argument("idea")
+    p_sb.add_argument("--checkpoint", default="auto")
+    p_sb.add_argument("--frames", type=int, default=4)
+    p_sb.add_argument("--style", default="cinematic")
+    p_sb.add_argument("--llm-model")
+    p_sb.add_argument("--llm-backend", choices=["ollama", "openai"], default="ollama")
+    p_sb.add_argument("--allow-low-memory", action="store_true")
+    p_as = pipe_sub.add_parser("audio-to-summary", help="Audio/Video -> Whisper transcript -> LLM summary + chapters.")
+    p_as.add_argument("audio", type=Path)
+    p_as.add_argument("--whisper-model", default="small")
+    p_as.add_argument("--language")
+    p_as.add_argument("--llm-model")
+    p_as.add_argument("--llm-backend", choices=["ollama", "openai"], default="ollama")
+
+    hist = sub.add_parser("history", help="Inspect or manage persistent local SQLite generation history.")
+    hist.add_argument("action", choices=["list", "stats", "delete"])
+    hist.add_argument("--kind", choices=["image", "video", "flux", "workflow"])
+    hist.add_argument("--query")
+    hist.add_argument("--id", type=int)
+    hist.add_argument("--limit", type=int, default=20)
+    hist.add_argument("--json", action="store_true")
 
     pdf = sub.add_parser("pdf-merge", help="Merge PDFs offline using optional pypdf.")
     pdf.add_argument("output", type=Path)
@@ -1332,11 +1647,11 @@ def main(argv: list[str] | None = None) -> int:
     tool = sub.add_parser("transcribe", help="Run local speech-to-text.")
     tool.add_argument("args", nargs=argparse.REMAINDER)
 
-    sub.add_parser("narrate", help="Experimental module held for dependency review.")
+    sub.add_parser("narrate", help="Legacy Chatterbox launcher (held for dependency review; use 'speak' for Piper/SAPI).")
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
-            for executable in ("opencode", "ollama", "ffmpeg"):
+            for executable in ("opencode", "ollama", "ffmpeg", "piper"):
                 print(f"{executable}: {'OK' if shutil.which(executable) else 'optional / missing'}")
             profile = hardware.build_profile()
             gpu_label = profile.primary_gpu.name if profile.primary_gpu else "CPU-only"
@@ -1368,6 +1683,17 @@ def main(argv: list[str] | None = None) -> int:
             print(endpoint(args.service))
         elif args.command == "models":
             return model_registry.main(args.args)
+        elif args.command == "chat":
+            msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [
+                {"role": "user", "content": args.prompt}
+            ]
+            out = llm_client.chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram)
+            print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["content"])
+        elif args.command == "enhance-prompt":
+            out = llm_client.enhance_prompt(
+                args.idea, mode=args.mode, style=args.style, model=args.model, backend=args.backend, relay_vram=args.relay_vram,
+            )
+            print(json.dumps(out, indent=2, ensure_ascii=False))
         elif args.command == "code":
             return coding(args.project, args.model)
         elif args.command == "image":
@@ -1391,7 +1717,6 @@ def main(argv: list[str] | None = None) -> int:
             height = args.height or (profile.image_defaults["height"] if args.auto_gpu and profile else args.size)
             count = max(args.count, len(prompts)) if args.prompts_file and args.count == 1 else args.count
 
-            # Keep exact single-shot fast path compatible with v0.1.0 when count=1 and no continuous flags are used.
             if (
                 count == 1
                 and not args.chain
@@ -1400,6 +1725,8 @@ def main(argv: list[str] | None = None) -> int:
                 and not args.make_video
                 and not args.preflight
                 and not args.auto_gpu
+                and not args.lora
+                and not args.relay_vram
                 and init_name is None
                 and args.width is None
                 and args.height is None
@@ -1441,8 +1768,13 @@ def main(argv: list[str] | None = None) -> int:
                 init_image=init_name,
                 denoise=args.denoise,
                 chain=args.chain,
+                anchor_image=args.anchor_image,
+                anchor_first=args.anchor_first,
+                anchor_interval=args.anchor_interval,
+                loras=args.lora,
                 allow_low_memory=args.allow_low_memory,
                 free_vram_between=free_vram or count > 1,
+                relay_vram=args.relay_vram,
                 wait_queue=args.wait_queue or count > 1,
                 wait_result=args.wait or count > 1 or args.chain or args.make_video or args.save_dir is not None,
                 save_dir=args.save_dir,
@@ -1464,6 +1796,59 @@ def main(argv: list[str] | None = None) -> int:
             if video_info is not None:
                 output["video"] = {"prompt_id": video_info["prompt_id"], "files": video_info["files"], "seconds": video_info["seconds"]}
             print(json.dumps(output, indent=2, ensure_ascii=False))
+        elif args.command == "flux-image":
+            graph = flux_image_graph(
+                args.unet,
+                args.prompt,
+                args.seed,
+                clip_name1=args.clip1,
+                clip_name2=args.clip2,
+                vae_name=args.vae,
+                loader=args.loader,
+                clip_type=args.clip_type,
+                clip_device=args.clip_device,
+                width=args.width,
+                height=args.height,
+                steps=args.steps,
+                guidance=args.guidance,
+                sampler=args.sampler,
+                scheduler=args.scheduler,
+                tiled_vae=args.tiled_vae,
+                loras=args.lora,
+            )
+            if args.preflight_only:
+                check = preflight_comfyui_graph(graph)
+                print(json.dumps(check, indent=2, ensure_ascii=False))
+                return 0 if check["ok"] else 1
+            jid = submit(graph, 4096, args.allow_low_memory, wait_queue=True, free_vram_before=True, relay_vram=args.relay_vram)
+            if args.wait:
+                done = wait_for_job(jid)
+                print(json.dumps(done, indent=2, ensure_ascii=False))
+                return 0 if done["success"] else 1
+            print(jid)
+        elif args.command == "workflow":
+            graph = workflows.load_workflow_file(args.file)
+            overrides: dict[str, Any] = {}
+            for pair in args.set:
+                if "=" not in pair:
+                    raise ValueError(f"Invalid --set override '{pair}'. Use NODE.INPUT=VALUE.")
+                k, v = pair.split("=", 1)
+                overrides[k.strip()] = v
+            if overrides:
+                graph = workflows.apply_overrides(graph, overrides)
+            if args.inspect:
+                print(json.dumps(workflows.extract_editable_fields(graph), indent=2, ensure_ascii=False))
+                return 0
+            if args.preflight_only:
+                check = preflight_comfyui_graph(graph)
+                print(json.dumps(check, indent=2, ensure_ascii=False))
+                return 0 if check["ok"] else 1
+            jid = submit(graph, 2048, args.allow_low_memory, wait_queue=True, free_vram_before=True, relay_vram=args.relay_vram)
+            if args.wait:
+                done = wait_for_job(jid)
+                print(json.dumps(done, indent=2, ensure_ascii=False))
+                return 0 if done["success"] else 1
+            print(jid)
         elif args.command == "video":
             if args.auto_gpu:
                 prof = hardware.build_profile()
@@ -1485,7 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
                 ref_name = upload_image_to_comfyui(args.upload_reference)
 
             if args.backend == "sequence":
-                ckpt = args.checkpoint or "v1-5-pruned-emaonly-fp16.safetensors"
+                ckpt = resolve_checkpoint(args.checkpoint or "v1-5-pruned-emaonly-fp16.safetensors")
                 frames = max(2, args.frames or 12)
                 w = args.width or 512
                 h = args.height or 320
@@ -1511,8 +1896,10 @@ def main(argv: list[str] | None = None) -> int:
                     init_image=ref_name,
                     denoise=args.denoise,
                     chain=True,
+                    anchor_first=True,
                     allow_low_memory=args.allow_low_memory,
                     free_vram_between=True,
+                    relay_vram=args.relay_vram,
                     wait_queue=True,
                     wait_result=True,
                 )
@@ -1609,6 +1996,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.allow_low_memory,
                 wait_queue=args.wait_queue,
                 free_vram_before=args.free_vram,
+                relay_vram=args.relay_vram,
             )
             if args.measure:
                 return measure(job, started, args.seed, meta=meta)
@@ -1634,6 +2022,58 @@ def main(argv: list[str] | None = None) -> int:
             if args.measure:
                 return measure(job, started, args.seed)
             print(job)
+        elif args.command == "docs-qa":
+            res = history_store.answer_documents(
+                args.question, args.sources, model=args.model, backend=args.backend, top_k=args.top_k, relay_vram=args.relay_vram,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else res["answer"])
+        elif args.command == "speak":
+            res = tts_local.synthesize(
+                args.text, args.output, engine=args.engine, voice_model=args.voice_model, language=args.language, speed=args.speed,
+            )
+            if args.mux_video:
+                if not args.mux_output:
+                    raise ValueError("Provide --mux-output when using --mux-video.")
+                res["muxed_video"] = str(tts_local.mux_video_audio(args.mux_video, args.output, args.mux_output))
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.command == "pipeline":
+            import pipelines
+            if args.pipe_cmd == "run":
+                out = pipelines.run_recipe_file(args.recipe)
+            elif args.pipe_cmd == "storyboard-to-video":
+                out = pipelines.run_storyboard_to_video(
+                    args.idea,
+                    checkpoint=args.checkpoint,
+                    frames=args.frames,
+                    style=args.style,
+                    llm_model=args.llm_model,
+                    llm_backend=args.llm_backend,
+                    allow_low_memory=args.allow_low_memory,
+                )
+            else:
+                out = pipelines.run_audio_to_summary(
+                    args.audio,
+                    whisper_model=args.whisper_model,
+                    language=args.language,
+                    llm_model=args.llm_model,
+                    llm_backend=args.llm_backend,
+                )
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        elif args.command == "history":
+            store = history_store.HistoryStore()
+            if args.action == "stats":
+                print(json.dumps(store.stats(), indent=2, ensure_ascii=False))
+            elif args.action == "delete":
+                if args.id is None:
+                    raise ValueError("Provide --id to delete a history entry.")
+                print(json.dumps({"deleted": store.delete_entry(args.id)}))
+            else:
+                entries = store.list_entries(kind=args.kind, query=args.query, limit=args.limit)
+                if args.json:
+                    print(json.dumps(entries, indent=2, ensure_ascii=False))
+                else:
+                    for item in entries:
+                        print(f"#{item['id']} [{item['kind']}] seed={item['seed']} {item['model']} | {item['prompt'][:60]}")
         elif args.command == "pdf-merge":
             merge_pdf(args.output, args.inputs)
         elif args.command == "automation":
@@ -1645,7 +2085,7 @@ def main(argv: list[str] | None = None) -> int:
             request("automation", f"/webhook/{args.hook}", payload)
             print("Local webhook accepted.")
         elif args.command == "narrate":
-            raise ValueError("Narration is on hold in v0.1.0. See SECURITY.md.")
+            raise ValueError("Legacy Chatterbox narration is on hold (see SECURITY.md). Use 'python community.py speak' for Piper ONNX / native TTS.")
         else:
             app = ROOT / "apps" / "faster-whisper" / "transcribe.py"
             return subprocess.call([sys.executable, str(app), *args.args])

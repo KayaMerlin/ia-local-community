@@ -1,4 +1,4 @@
-"""Zero-dependency loopback Web Studio for IA-Local-Community."""
+"""Zero-dependency loopback Web Studio v0.3.0 for IA-Local-Community."""
 from __future__ import annotations
 
 import argparse
@@ -19,16 +19,21 @@ import webbrowser
 
 import community
 import hardware
+import history_store
+import llm_client
 import model_registry
 import modelpacks
+import pipelines
+import tts_local
+import workflows
 
 VERSION = community.VERSION
 ALLOWED_BIND_HOSTS = {"127.0.0.1", "localhost", "::1"}
-MAX_JSON_BODY = 20 * 1024 * 1024  # allows base64 reference image upload up to ~15 MB
+MAX_JSON_BODY = 20 * 1024 * 1024
 
 
 class JobStore:
-    """Thread-safe in-memory tracker for downloads, pulls, continuous image runs, and video jobs."""
+    """Thread-safe in-memory tracker for downloads, pulls, continuous images, video, workflows, and pipelines."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -107,75 +112,47 @@ def _build_video_graph_from_payload(body: dict[str, Any]) -> tuple[dict[str, Any
 
     if backend == "wan":
         graph = community.wan_video_graph(
-            prompt,
-            seed,
-            negative=negative,
-            reference=reference,
-            width=int(body.get("width") or 640),
-            height=int(body.get("height") or 384),
-            length=int(body.get("frames") or 33),
-            steps=int(body.get("steps") or 20),
-            cfg=float(body.get("cfg") or 6.0),
-            sampler=str(body.get("sampler") or "uni_pc"),
-            scheduler=str(body.get("scheduler") or "simple"),
-            fps=int(body.get("fps") or 16),
+            prompt, seed, negative=negative, reference=reference,
+            width=int(body.get("width") or 640), height=int(body.get("height") or 384),
+            length=int(body.get("frames") or 33), steps=int(body.get("steps") or 20),
+            cfg=float(body.get("cfg") or 6.0), sampler=str(body.get("sampler") or "uni_pc"),
+            scheduler=str(body.get("scheduler") or "simple"), fps=int(body.get("fps") or 16),
             loader=str(body.get("loader") or "unet"),
             unet_name=str(body.get("unet") or "wan2.1_t2v_1.3B_fp16.safetensors"),
             clip_name=str(body.get("clip") or "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
             vae_name=str(body.get("vae") or "wan_2.1_vae.safetensors"),
-            clip_device=clip_device,
-            tiled_vae=tiled_vae,
+            clip_device=clip_device, tiled_vae=tiled_vae,
         )
         return graph, 3500, {"backend": "wan", "pack": "wan21-t2v-1.3b"}
     if backend == "ltxv":
         graph = community.ltxv_video_graph(
-            prompt,
-            seed,
-            negative=negative,
-            reference=reference,
-            width=int(body.get("width") or 512),
-            height=int(body.get("height") or 320),
-            length=int(body.get("frames") or 25),
-            steps=int(body.get("steps") or 8),
-            cfg=float(body.get("cfg") or 1.0),
-            sampler=str(body.get("sampler") or "euler"),
+            prompt, seed, negative=negative, reference=reference,
+            width=int(body.get("width") or 512), height=int(body.get("height") or 320),
+            length=int(body.get("frames") or 25), steps=int(body.get("steps") or 8),
+            cfg=float(body.get("cfg") or 1.0), sampler=str(body.get("sampler") or "euler"),
             fps=int(body.get("fps") or 24),
             checkpoint=str(body.get("checkpoint") or "ltxv-2b-0.9.8-distilled-fp8.safetensors"),
             clip_name=str(body.get("clip") or "t5xxl_fp8_e4m3fn_scaled.safetensors"),
-            clip_device=clip_device,
-            tiled_vae=tiled_vae,
+            clip_device=clip_device, tiled_vae=tiled_vae,
         )
         return graph, 3500, {"backend": "ltxv", "pack": "ltxv-2b-distilled-fp8"}
     if backend == "minimax-h3":
         graph = community.video_graph(
-            prompt,
-            seed,
-            reference,
-            width=int(body.get("width") or 320),
-            height=int(body.get("height") or 192),
-            length=int(body.get("frames") or 22),
-            steps=int(body.get("steps") or 4),
-            sampler=str(body.get("sampler") or "res_multistep"),
-            scheduler=str(body.get("scheduler") or "beta"),
+            prompt, seed, reference,
+            width=int(body.get("width") or 320), height=int(body.get("height") or 192),
+            length=int(body.get("frames") or 22), steps=int(body.get("steps") or 4),
+            sampler=str(body.get("sampler") or "res_multistep"), scheduler=str(body.get("scheduler") or "beta"),
             loader=str(body.get("loader") or "gguf"),
             unet_name=str(body.get("unet") or "Minimax-h3-Singularity-ref2va-v2-Pruned-Q3_K_M.gguf"),
             clip_name=str(body.get("clip") or "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
-            clip_device=clip_device,
-            tiled_vae=tiled_vae,
-            fps=int(body.get("fps") or 24),
+            clip_device=clip_device, tiled_vae=tiled_vae, fps=int(body.get("fps") or 24),
         )
         return graph, 10240, {"backend": "minimax-h3", "pack": "minimax-h3-singularity-v2-q3"}
     if backend == "sequence":
         ckpt = str(body.get("checkpoint") or "v1-5-pruned-emaonly-fp16.safetensors")
         graph = community.image_graph(
-            ckpt,
-            prompt,
-            seed,
-            width=int(body.get("width") or 512),
-            height=int(body.get("height") or 320),
-            negative=negative,
-            steps=int(body.get("steps") or 15),
-            cfg=float(body.get("cfg") or 6.0),
+            ckpt, prompt, seed, width=int(body.get("width") or 512), height=int(body.get("height") or 320),
+            negative=negative, steps=int(body.get("steps") or 15), cfg=float(body.get("cfg") or 6.0),
             tiled_vae=tiled_vae,
         )
         return graph, 2200, {"backend": "sequence", "pack": "sd15-base"}
@@ -186,8 +163,13 @@ def render_html(token: str) -> str:
     return HTML_TEMPLATE.replace("__COMMUNITY_TOKEN__", token).replace("__VERSION__", VERSION)
 
 
-def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    token: str,
+    jobs: JobStore,
+    hist: history_store.HistoryStore | None = None,
+) -> type[BaseHTTPRequestHandler]:
     html_bytes = render_html(token).encode("utf-8")
+    store = hist or history_store.HistoryStore()
 
     class StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -250,6 +232,7 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                         "hardware": profile.to_dict(),
                         "comfyui_stats": comfy_stats,
                         "queue": queue_info,
+                        "tts_engines": tts_local.available_engines(),
                     })
                     return
                 if path == "/api/comfyui/models":
@@ -262,6 +245,15 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     blob = community.fetch_comfyui_file(fname, sub, ftype)
                     mime, _ = mimetypes.guess_type(fname)
                     self._send_bytes(HTTPStatus.OK, blob, mime or "application/octet-stream")
+                    return
+                if path == "/api/llm/models":
+                    backend = (qs.get("backend") or ["ollama"])[0]
+                    try:
+                        models = llm_client.list_models(backend)
+                        online = True
+                    except (OSError, ValueError):
+                        models, online = [], False
+                    self._send_json(HTTPStatus.OK, {"ok": True, "backend": backend, "online": online, "models": models})
                     return
                 if path == "/api/ollama/models":
                     profile = hardware.build_profile()
@@ -295,14 +287,21 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/packs":
                     packs = modelpacks.manifest()
-                    summary = {}
-                    for name, p in packs.items():
-                        summary[name] = {
-                            **p,
-                            "total_gib": round(sum(row[4] for row in p["assets"]) / 1024**3, 2),
-                            "file_count": len(p["assets"]),
-                        }
+                    summary = {
+                        name: {**p, "total_gib": round(sum(row[4] for row in p["assets"]) / 1024**3, 2), "file_count": len(p["assets"])}
+                        for name, p in packs.items()
+                    }
                     self._send_json(HTTPStatus.OK, {"ok": True, "packs": summary})
+                    return
+                if path == "/api/history":
+                    kind = (qs.get("kind") or [None])[0] or None
+                    q = (qs.get("q") or [None])[0] or None
+                    limit = int((qs.get("limit") or ["40"])[0])
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "entries": store.list_entries(kind=kind, query=q, limit=limit),
+                        "stats": store.stats(),
+                    })
                     return
                 if path == "/api/jobs":
                     self._send_json(HTTPStatus.OK, {"ok": True, "jobs": jobs.list_recent()})
@@ -334,10 +333,11 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return
                 if path == "/api/comfyui/promote":
-                    fname = str(body.get("filename") or "").strip()
-                    sub = str(body.get("subfolder") or "")
-                    ftype = str(body.get("type") or "output")
-                    promoted = community.promote_output_to_input(fname, sub, ftype)
+                    promoted = community.promote_output_to_input(
+                        str(body.get("filename") or "").strip(),
+                        str(body.get("subfolder") or ""),
+                        str(body.get("type") or "output"),
+                    )
                     self._send_json(HTTPStatus.OK, {"ok": True, "name": promoted})
                     return
                 if path == "/api/comfyui/upload":
@@ -348,6 +348,32 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     raw = base64.b64decode(b64, validate=True)
                     uploaded = community.upload_image_to_comfyui(raw, filename=fname, overwrite=True)
                     self._send_json(HTTPStatus.OK, {"ok": True, "name": uploaded})
+                    return
+                if path == "/api/llm/unload":
+                    unloaded = llm_client.unload_ollama_models()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "unloaded": unloaded})
+                    return
+                if path == "/api/llm/chat":
+                    reply = llm_client.chat(
+                        body.get("messages") or [],
+                        model=(str(body.get("model") or "").strip() or None),
+                        backend=str(body.get("backend") or "ollama"),
+                        temperature=float(body.get("temperature", 0.7)),
+                        max_tokens=int(body.get("max_tokens", 1024)),
+                        relay_vram=bool(body.get("relay_vram", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "reply": reply})
+                    return
+                if path == "/api/llm/enhance":
+                    enhanced = llm_client.enhance_prompt(
+                        str(body.get("idea") or ""),
+                        mode=str(body.get("mode") or "image"),
+                        style=str(body.get("style") or "cinematic"),
+                        model=(str(body.get("model") or "").strip() or None),
+                        backend=str(body.get("backend") or "ollama"),
+                        relay_vram=bool(body.get("relay_vram", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "enhanced": enhanced})
                     return
                 if path == "/api/ollama/pull":
                     tag = str(body.get("model") or "").strip()
@@ -368,29 +394,24 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
                     return
                 if path == "/api/ollama/delete":
-                    tag = str(body.get("model") or "").strip()
-                    model_registry.ollama_delete(tag)
+                    model_registry.ollama_delete(str(body.get("model") or "").strip())
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return
                 if path == "/api/hf/download":
                     repo = str(body.get("repo") or "").strip()
                     rfile = str(body.get("file") or "").strip()
-                    store = Path(str(body.get("store") or "").strip())
+                    store_dir = Path(str(body.get("store") or "").strip())
                     category = body.get("category") or None
-                    accept = bool(body.get("accept_license", False))
-                    if not accept:
+                    if not bool(body.get("accept_license", False)):
                         raise ValueError("License acceptance checkbox is required before downloading.")
 
                     def run_hf(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
                         def on_prog(done: int, total: int, speed: float) -> None:
                             pct = round(min(100.0, (done / max(1, total)) * 100.0), 1)
-                            update({
-                                "percent": pct,
-                                "message": f"{done / 1024**3:.2f}/{total / 1024**3:.2f} GiB ({speed / 1024**2:.1f} MiB/s)",
-                            })
+                            update({"percent": pct, "message": f"{done / 1024**3:.2f}/{total / 1024**3:.2f} GiB ({speed / 1024**2:.1f} MiB/s)"})
 
                         target = model_registry.download_hf_file(
-                            repo, rfile, store, category=category, accept_license=True, progress_cb=on_prog
+                            repo, rfile, store_dir, category=category, accept_license=True, progress_cb=on_prog
                         )
                         return {"saved": str(target)}
 
@@ -399,56 +420,43 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     return
                 if path == "/api/packs/verify":
                     pack_name = str(body.get("pack") or "")
-                    store = Path(str(body.get("store") or "").strip()).resolve()
+                    store_dir = Path(str(body.get("store") or "").strip()).resolve()
                     packs = modelpacks.manifest()
                     if pack_name not in packs:
                         raise ValueError("Unknown model pack.")
-                    if not store.is_dir() or store.is_relative_to(modelpacks.ROOT):
+                    if not store_dir.is_dir() or store_dir.is_relative_to(modelpacks.ROOT):
                         raise ValueError("Store must be an existing directory outside the repository.")
                     assets = [modelpacks.Asset(*row) for row in packs[pack_name]["assets"]]
-                    verified: list[str] = []
-                    missing: list[str] = []
+                    verified, missing = [], []
                     for asset in assets:
-                        target = asset.target(store)
-                        if modelpacks.existing(asset, target):
-                            verified.append(target.name)
-                        else:
-                            missing.append(target.name)
-                    self._send_json(HTTPStatus.OK, {
-                        "ok": True,
-                        "pack": pack_name,
-                        "complete": not missing,
-                        "verified": verified,
-                        "missing": missing,
-                    })
+                        t = asset.target(store_dir)
+                        (verified if modelpacks.existing(asset, t) else missing).append(t.name)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "pack": pack_name, "complete": not missing, "verified": verified, "missing": missing})
                     return
                 if path == "/api/packs/install":
                     pack_name = str(body.get("pack") or "")
-                    store = Path(str(body.get("store") or "").strip()).resolve()
+                    store_dir = Path(str(body.get("store") or "").strip()).resolve()
                     accept = bool(body.get("accept_license", False))
                     allow_exp = bool(body.get("allow_experimental", False))
                     packs = modelpacks.manifest()
                     if pack_name not in packs:
                         raise ValueError("Unknown model pack.")
                     pack = packs[pack_name]
-                    if not store.is_dir() or store.is_relative_to(modelpacks.ROOT):
+                    if not store_dir.is_dir() or store_dir.is_relative_to(modelpacks.ROOT):
                         raise ValueError("Store must be an existing directory outside the repository.")
                     if not accept or (pack["experimental"] and not allow_exp):
                         raise ValueError("Accept the license (and experimental opt-in if applicable).")
 
                     def run_pack(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
                         assets = [modelpacks.Asset(*row) for row in pack["assets"]]
-                        targets = [(a, a.target(store)) for a in assets]
+                        targets = [(a, a.target(store_dir)) for a in assets]
                         pending = [(a, p) for a, p in targets if not modelpacks.existing(a, p)]
                         total_all = sum(a.size for a, _ in pending) or 1
                         done_prev = 0
                         for idx, (asset, target) in enumerate(pending, start=1):
                             def on_prog(done: int, total: int, speed: float) -> None:
                                 overall = ((done_prev + done) / total_all) * 100.0
-                                update({
-                                    "percent": round(min(99.9, overall), 1),
-                                    "message": f"[{idx}/{len(pending)}] {target.name} ({speed / 1024**2:.1f} MiB/s)",
-                                })
+                                update({"percent": round(min(99.9, overall), 1), "message": f"[{idx}/{len(pending)}] {target.name} ({speed / 1024**2:.1f} MiB/s)"})
 
                             modelpacks.download(asset, target, progress_cb=on_prog, resume=True)
                             done_prev += asset.size
@@ -457,14 +465,91 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     job = jobs.start("pack_install", f"Pack: {pack_name}", run_pack)
                     self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
                     return
-                if path == "/api/tools/pdf-merge":
-                    output = Path(str(body.get("output") or "").strip())
-                    raw_inputs = body.get("inputs") or []
-                    if not output.name or not isinstance(raw_inputs, list) or len(raw_inputs) < 2:
-                        raise ValueError("Provide an output PDF path and at least two input PDF paths.")
-                    inputs = [Path(str(p).strip()) for p in raw_inputs if str(p).strip()]
-                    community.merge_pdf(output, inputs)
-                    self._send_json(HTTPStatus.OK, {"ok": True, "output": str(output)})
+                if path == "/api/history/delete":
+                    deleted = store.delete_entry(int(body.get("id")))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted})
+                    return
+                if path == "/api/workflow/inspect":
+                    raw_wf = body.get("workflow")
+                    graph = workflows.validate_api_workflow(json.loads(raw_wf) if isinstance(raw_wf, str) else raw_wf)
+                    fields = workflows.extract_editable_fields(graph)
+                    pf = None
+                    if bool(body.get("preflight", False)):
+                        pf = community.preflight_comfyui_graph(graph)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "node_count": len(graph), "fields": fields, "preflight": pf})
+                    return
+                if path == "/api/workflow/run":
+                    raw_wf = body.get("workflow")
+                    graph = workflows.validate_api_workflow(json.loads(raw_wf) if isinstance(raw_wf, str) else raw_wf)
+                    overrides = body.get("overrides") or {}
+                    if overrides:
+                        graph = workflows.apply_overrides(graph, overrides)
+                    relay_vram = bool(body.get("relay_vram", False))
+                    allow_low = bool(body.get("allow_low_memory", False))
+
+                    def run_wf(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        update({"percent": 5.0, "message": "Preflight check on imported workflow..."})
+                        pf = community.preflight_comfyui_graph(graph)
+                        if not pf["ok"]:
+                            raise ValueError(f"Workflow preflight failed: {json.dumps(pf, ensure_ascii=False)}")
+                        cid = f"wf-{uuid.uuid4().hex[:10]}"
+                        jid = community.submit(graph, 2048, allow_low, wait_queue=True, free_vram_before=True, relay_vram=relay_vram, client_id=cid)
+
+                        def on_step(evt: dict[str, Any]) -> None:
+                            if evt.get("event") == "progress":
+                                update({"percent": round(10.0 + evt.get("percent", 0.0) * 0.85, 1), "message": f"Step {evt['step']}/{evt['total_steps']} (node {evt['node']})"})
+                            elif evt.get("event") == "executing":
+                                update({"message": f"Executing node {evt['node']}..."})
+
+                        done = community.wait_for_job(jid, client_id=cid, step_cb=on_step)
+                        if done["error"]:
+                            raise ValueError(done["error"])
+                        store.record("workflow", f"Imported workflow ({len(graph)} nodes)", backend="comfyui-workflow", seconds=done["seconds"], files=done["files"], params={"overrides": overrides})
+                        return done
+
+                    job = jobs.start("workflow", f"Workflow ({len(graph)} nodes)", run_wf)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
+                    return
+                if path == "/api/image/flux":
+                    unet = str(body.get("unet") or "").strip()
+                    prompt = str(body.get("prompt") or "").strip()
+                    graph = community.flux_image_graph(
+                        unet, prompt, int(body.get("seed", 42)),
+                        clip_name1=str(body.get("clip1") or "clip_l.safetensors"),
+                        clip_name2=str(body.get("clip2") or "t5xxl_fp8_e4m3fn_scaled.safetensors"),
+                        vae_name=str(body.get("vae") or "ae.safetensors"),
+                        loader=str(body.get("loader") or "unet"),
+                        clip_type=str(body.get("clip_type") or "flux"),
+                        clip_device=str(body.get("clip_device") or "cpu"),
+                        width=int(body.get("width") or 1024),
+                        height=int(body.get("height") or 1024),
+                        steps=int(body.get("steps") or 20),
+                        guidance=float(body.get("guidance") or 3.5),
+                        tiled_vae=bool(body.get("tiled_vae", True)),
+                        loras=body.get("loras") or [],
+                    )
+                    relay_vram = bool(body.get("relay_vram", True))
+                    allow_low = bool(body.get("allow_low_memory", False))
+
+                    def run_flux(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        pf = community.preflight_comfyui_graph(graph)
+                        if not pf["ok"]:
+                            raise ValueError(f"Flux preflight failed: {json.dumps(pf, ensure_ascii=False)}")
+                        cid = f"flux-{uuid.uuid4().hex[:10]}"
+                        jid = community.submit(graph, 4096, allow_low, wait_queue=True, free_vram_before=True, relay_vram=relay_vram, client_id=cid)
+
+                        def on_step(evt: dict[str, Any]) -> None:
+                            if evt.get("event") == "progress":
+                                update({"percent": round(10.0 + evt.get("percent", 0.0) * 0.85, 1), "message": f"Flux step {evt['step']}/{evt['total_steps']}"})
+
+                        done = community.wait_for_job(jid, client_id=cid, step_cb=on_step)
+                        if done["error"]:
+                            raise ValueError(done["error"])
+                        store.record("flux", prompt, model=unet, backend="flux", seed=int(body.get("seed", 42)), width=int(body.get("width") or 1024), height=int(body.get("height") or 1024), steps=int(body.get("steps") or 20), seconds=done["seconds"], files=done["files"])
+                        return {"images": [{"index": 1, "seed": int(body.get("seed", 42)), "files": done["files"], "seconds": done["seconds"]}]}
+
+                    job = jobs.start("image", f"Flux: {prompt[:36]}", run_flux)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
                     return
                 if path == "/api/image/generate":
                     ckpt = str(body.get("checkpoint") or "").strip()
@@ -472,8 +557,7 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     if isinstance(raw_prompts, list):
                         prompts = [str(p).strip() for p in raw_prompts if str(p).strip()]
                     else:
-                        text = str(body.get("prompt") or "")
-                        prompts = [line.strip() for line in text.splitlines() if line.strip()]
+                        prompts = [line.strip() for line in str(body.get("prompt") or "").splitlines() if line.strip()]
                     if not prompts:
                         raise ValueError("Enter at least one prompt.")
                     count = int(body.get("count") or 1)
@@ -482,39 +566,40 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     fps = int(body.get("fps") or 8)
 
                     def run_img(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        frame_num = [1]
+
+                        def on_step(evt: dict[str, Any]) -> None:
+                            if evt.get("event") == "progress":
+                                base_pct = ((frame_num[0] - 1) / max(1, count)) * (85.0 if make_video else 100.0)
+                                frac = (evt.get("percent", 0.0) / 100.0) * ((85.0 if make_video else 100.0) / max(1, count))
+                                update({"percent": round(min(99.0, base_pct + frac), 1), "message": f"Frame {frame_num[0]}/{count} · Step {evt['step']}/{evt['total_steps']}"})
+
                         def on_frame(entry: dict[str, Any]) -> None:
+                            frame_num[0] = entry["index"] + 1
                             pct = round((entry["index"] / max(1, count)) * (85.0 if make_video else 100.0), 1)
-                            update({
-                                "percent": pct,
-                                "message": f"Frame {entry['index']}/{count} ready ({entry.get('seconds', 0)}s)",
-                                "event": entry,
-                            })
+                            update({"percent": pct, "message": f"Frame {entry['index']}/{count} ready ({entry.get('seconds', 0)}s)", "event": entry})
 
                         resolved_ckpt = community.resolve_checkpoint(ckpt)
                         items = community.generate_images(
-                            resolved_ckpt,
-                            prompts,
-                            count=count,
-                            seed=int(body.get("seed", 42)),
-                            seed_step=int(body.get("seed_step", 1)),
-                            width=int(body.get("width") or 512),
-                            height=int(body.get("height") or 512),
-                            negative=str(body.get("negative") or ""),
-                            steps=int(body.get("steps") or 20),
-                            cfg=float(body.get("cfg") or 6.0),
-                            sampler=str(body.get("sampler") or "euler"),
-                            scheduler=str(body.get("scheduler") or "normal"),
-                            batch_size=int(body.get("batch_size") or 1),
+                            resolved_ckpt, prompts,
+                            count=count, seed=int(body.get("seed", 42)), seed_step=int(body.get("seed_step", 1)),
+                            width=int(body.get("width") or 512), height=int(body.get("height") or 512),
+                            negative=str(body.get("negative") or ""), steps=int(body.get("steps") or 20),
+                            cfg=float(body.get("cfg") or 6.0), sampler=str(body.get("sampler") or "euler"),
+                            scheduler=str(body.get("scheduler") or "normal"), batch_size=int(body.get("batch_size") or 1),
                             tiled_vae=bool(body.get("tiled_vae", False)),
                             init_image=(str(body.get("init_image") or "").strip() or None),
                             denoise=float(body.get("denoise") or 0.55),
                             chain=chain,
+                            anchor_image=(str(body.get("anchor_image") or "").strip() or None),
+                            anchor_first=bool(body.get("anchor_first", False)),
+                            anchor_interval=int(body.get("anchor_interval") or 3),
+                            loras=body.get("loras") or [],
                             allow_low_memory=bool(body.get("allow_low_memory", False)),
                             free_vram_between=bool(body.get("free_vram", True)),
-                            wait_queue=True,
-                            wait_result=True,
-                            run_preflight=True,
-                            progress_cb=on_frame,
+                            relay_vram=bool(body.get("relay_vram", False)),
+                            wait_queue=True, wait_result=True, run_preflight=True,
+                            progress_cb=on_frame, step_cb=on_step, history=store,
                         )
                         video_out = None
                         if make_video and len(items) >= 2:
@@ -523,9 +608,7 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                             for idx, it in enumerate(items):
                                 f = it["files"][0]
                                 blob = community.fetch_comfyui_file(f["filename"], f["subfolder"], f["type"])
-                                uploaded_frames.append(
-                                    community.upload_image_to_comfyui(blob, filename=f"seq_ui_{idx + 1:03d}.png")
-                                )
+                                uploaded_frames.append(community.upload_image_to_comfyui(blob, filename=f"seq_ui_{idx + 1:03d}.png"))
                             vg = community.stitch_frames_video_graph(uploaded_frames, fps=fps)
                             vj = community.submit(vg, 0, allow_low_memory=True, wait_queue=True, free_vram_before=True)
                             video_out = community.wait_for_job(vj)
@@ -545,6 +628,7 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                     if backend != "sequence" and not bool(body.get("allow_experimental", False)):
                         raise ValueError("Check the experimental opt-in box before running this video backend.")
                     allow_low = bool(body.get("allow_low_memory", False))
+                    relay_vram = bool(body.get("relay_vram", False))
 
                     def run_vid(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
                         if backend == "sequence":
@@ -553,31 +637,17 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                             update({"percent": 5.0, "message": f"Generating {frames} chained frames..."})
 
                             def on_frame(entry: dict[str, Any]) -> None:
-                                update({
-                                    "percent": round((entry["index"] / frames) * 85.0, 1),
-                                    "message": f"Frame {entry['index']}/{frames} ready",
-                                })
+                                update({"percent": round((entry["index"] / frames) * 85.0, 1), "message": f"Frame {entry['index']}/{frames} ready"})
 
                             seq = community.generate_images(
-                                ckpt,
-                                [str(body.get("prompt") or "")],
-                                count=frames,
-                                seed=int(body.get("seed", 42)),
-                                width=int(body.get("width") or 512),
-                                height=int(body.get("height") or 320),
-                                negative=str(body.get("negative") or ""),
-                                steps=int(body.get("steps") or 15),
-                                cfg=float(body.get("cfg") or 6.0),
-                                tiled_vae=bool(body.get("tiled_vae", True)),
+                                ckpt, [str(body.get("prompt") or "")], count=frames, seed=int(body.get("seed", 42)),
+                                width=int(body.get("width") or 512), height=int(body.get("height") or 320),
+                                negative=str(body.get("negative") or ""), steps=int(body.get("steps") or 15),
+                                cfg=float(body.get("cfg") or 6.0), tiled_vae=bool(body.get("tiled_vae", True)),
                                 init_image=(str(body.get("reference") or "").strip() or None),
-                                denoise=float(body.get("denoise") or 0.45),
-                                chain=True,
-                                allow_low_memory=allow_low,
-                                free_vram_between=True,
-                                wait_queue=True,
-                                wait_result=True,
-                                run_preflight=True,
-                                progress_cb=on_frame,
+                                denoise=float(body.get("denoise") or 0.45), chain=True, anchor_first=True,
+                                allow_low_memory=allow_low, free_vram_between=True, relay_vram=relay_vram,
+                                wait_queue=True, wait_result=True, run_preflight=True, progress_cb=on_frame,
                             )
                             update({"percent": 90.0, "message": "Stitching frames into MP4..."})
                             uploaded = []
@@ -590,6 +660,7 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                             done = community.wait_for_job(vj)
                             if done["error"]:
                                 raise ValueError(done["error"])
+                            store.record("video", str(body.get("prompt") or ""), model=ckpt, backend="sequence", seed=int(body.get("seed", 42)), width=int(body.get("width") or 512), height=int(body.get("height") or 320), seconds=done["seconds"], files=done["files"])
                             return {"backend": "sequence", "frames": frames, "files": done["files"], "seconds": done["seconds"]}
 
                         graph, min_vram, meta = _build_video_graph_from_payload(body)
@@ -597,24 +668,82 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
                         check = community.preflight_comfyui_graph(graph)
                         if not check["ok"]:
                             raise ValueError(f"Preflight failed: {json.dumps(check, ensure_ascii=False)}")
-                        update({"percent": 15.0, "message": f"Queued {backend} video in ComfyUI..."})
-                        jid = community.submit(
-                            graph,
-                            min_vram,
-                            allow_low_memory=allow_low,
-                            wait_queue=True,
-                            free_vram_before=True,
-                        )
-                        update({"percent": 35.0, "message": f"Rendering {backend} (job {jid[:8]})..."})
-                        done = community.wait_for_job(jid)
+                        cid = f"vid-{uuid.uuid4().hex[:10]}"
+                        jid = community.submit(graph, min_vram, allow_low_memory=allow_low, wait_queue=True, free_vram_before=True, relay_vram=relay_vram, client_id=cid)
+
+                        def on_step(evt: dict[str, Any]) -> None:
+                            if evt.get("event") == "progress":
+                                update({"percent": round(15.0 + evt.get("percent", 0.0) * 0.80, 1), "message": f"{backend} · Step {evt['step']}/{evt['total_steps']}"})
+                            elif evt.get("event") == "executing":
+                                update({"message": f"{backend} · Node {evt['node']}"})
+
+                        done = community.wait_for_job(jid, client_id=cid, step_cb=on_step)
                         if done["error"]:
                             raise ValueError(done["error"])
                         if not done["success"]:
                             raise ValueError(f"Video failed in ComfyUI (status={done['status']}).")
+                        store.record("video", str(body.get("prompt") or ""), model=str(body.get("unet") or body.get("checkpoint") or ""), backend=backend, seed=int(body.get("seed", 42)), width=int(body.get("width") or 0), height=int(body.get("height") or 0), seconds=done["seconds"], files=done["files"])
                         return {**meta, "prompt_id": jid, "files": done["files"], "seconds": done["seconds"]}
 
                     job = jobs.start("video", f"Video ({backend})", run_vid)
                     self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
+                    return
+                if path == "/api/pipeline/storyboard":
+                    idea = str(body.get("idea") or "").strip()
+                    if not idea:
+                        raise ValueError("Provide a story idea.")
+
+                    def run_sb(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        return pipelines.run_storyboard_to_video(
+                            idea,
+                            checkpoint=str(body.get("checkpoint") or "auto"),
+                            frames=int(body.get("frames") or 4),
+                            style=str(body.get("style") or "cinematic"),
+                            width=int(body.get("width") or 512),
+                            height=int(body.get("height") or 320),
+                            llm_model=(str(body.get("llm_model") or "").strip() or None),
+                            llm_backend=str(body.get("llm_backend") or "ollama"),
+                            relay_vram=bool(body.get("relay_vram", True)),
+                            allow_low_memory=bool(body.get("allow_low_memory", False)),
+                            progress_cb=update,
+                        )
+
+                    job = jobs.start("pipeline", f"Storyboard->Video: {idea[:32]}", run_sb)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
+                    return
+                if path == "/api/tools/docs-qa":
+                    question = str(body.get("question") or "").strip()
+                    raw_paths = body.get("sources") or []
+                    sources = [Path(str(p).strip()) for p in raw_paths if str(p).strip()]
+                    res = history_store.answer_documents(
+                        question, sources,
+                        model=(str(body.get("model") or "").strip() or None),
+                        backend=str(body.get("backend") or "ollama"),
+                        top_k=int(body.get("top_k") or 4),
+                        relay_vram=bool(body.get("relay_vram", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "qa": res})
+                    return
+                if path == "/api/tools/speak":
+                    text = str(body.get("text") or "").strip()
+                    output = Path(str(body.get("output") or "").strip())
+                    vmodel = str(body.get("voice_model") or "").strip()
+                    res = tts_local.synthesize(
+                        text, output,
+                        engine=str(body.get("engine") or "auto"),
+                        voice_model=Path(vmodel) if vmodel else None,
+                        language=str(body.get("language") or "pt-br"),
+                        speed=float(body.get("speed") or 1.0),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "tts": res})
+                    return
+                if path == "/api/tools/pdf-merge":
+                    output = Path(str(body.get("output") or "").strip())
+                    raw_inputs = body.get("inputs") or []
+                    if not output.name or not isinstance(raw_inputs, list) or len(raw_inputs) < 2:
+                        raise ValueError("Provide an output PDF path and at least two input PDF paths.")
+                    community.merge_pdf(output, [Path(str(p).strip()) for p in raw_inputs if str(p).strip()])
+                    self._send_json(HTTPStatus.OK, {"ok": True, "output": str(output)})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
             except PermissionError as exc:
@@ -625,12 +754,18 @@ def make_handler(token: str, jobs: JobStore) -> type[BaseHTTPRequestHandler]:
     return StudioHandler
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8765) -> tuple[ThreadingHTTPServer, str, JobStore]:
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    history_db: Path | None = None,
+) -> tuple[ThreadingHTTPServer, str, JobStore]:
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError("Web Studio must bind strictly to a loopback host (127.0.0.1, localhost, or ::1).")
     token = secrets.token_urlsafe(24)
     jobs = JobStore()
-    server = ThreadingHTTPServer((host, port), make_handler(token, jobs))
+    hist = history_store.HistoryStore(history_db)
+    server = ThreadingHTTPServer((host, port), make_handler(token, jobs, hist))
     return server, token, jobs
 
 
@@ -699,12 +834,12 @@ HTML_TEMPLATE = """<!doctype html>
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; flex-wrap: wrap; }
   .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--surface2); border: 1px solid var(--border); color: var(--accent2); }
   nav { display: flex; gap: 8px; padding: 12px 22px; background: #0e1529; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 8px 13px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
   nav button.active { background: var(--surface2); color: var(--text); border-color: var(--accent); }
-  main { max-width: 1240px; margin: 0 auto; padding: 20px; }
+  main { max-width: 1260px; margin: 0 auto; padding: 20px; }
   .tab { display: none; }
   .tab.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
   .grid2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
   @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
@@ -712,9 +847,9 @@ HTML_TEMPLATE = """<!doctype html>
   h3 { margin: 0 0 8px; font-size: 14px; color: var(--accent2); }
   label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
   input, select, textarea { width: 100%; background: #0b1122; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font: inherit; }
-  textarea { min-height: 76px; resize: vertical; }
+  textarea { min-height: 74px; resize: vertical; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .row > * { flex: 1; min-width: 110px; }
+  .row > * { flex: 1; min-width: 105px; }
   .pills { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
   .btn { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; }
   .btn:hover { filter: brightness(1.1); }
@@ -731,13 +866,19 @@ HTML_TEMPLATE = """<!doctype html>
   .thumb { background: #090e1c; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   .thumb img, .thumb video { width: 100%; display: block; }
   .thumb .meta { padding: 7px 8px; font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
+  .chat-box { max-height: 360px; overflow-y: auto; background: #080d1a; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+  .msg { padding: 8px 11px; border-radius: 8px; margin-bottom: 8px; font-size: 13px; white-space: pre-wrap; }
+  .msg.user { background: rgba(99,102,241,.22); margin-left: 14%; }
+  .msg.assistant { background: var(--surface2); margin-right: 10%; }
   .prog-wrap { background: #090e1c; border: 1px solid var(--border); border-radius: 999px; height: 10px; overflow: hidden; margin: 6px 0; }
   .prog-bar { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .25s; }
-  .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; color: var(--text); }
+  .check { display: flex; align-items: center; gap: 8px; margin: 7px 0; font-size: 13px; color: var(--text); }
   .check input { width: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
   .muted { color: var(--muted); font-size: 12px; }
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-top: 12px; background: #0f162a; }
+  summary { cursor: pointer; font-weight: 600; color: var(--accent2); }
 </style>
 </head>
 <body>
@@ -756,11 +897,12 @@ HTML_TEMPLATE = """<!doctype html>
 
 <nav>
   <button class="active" data-tab="dash" data-i18n="tab_dash" onclick="openTab('dash', this)">1. Painel &amp; GPU</button>
-  <button data-tab="models" data-i18n="tab_models" onclick="openTab('models', this)">2. Modelos (API)</button>
-  <button data-tab="images" data-i18n="tab_images" onclick="openTab('images', this)">3. Imagens &amp; Contínuo</button>
-  <button data-tab="video" data-i18n="tab_video" onclick="openTab('video', this)">4. Vídeo</button>
-  <button data-tab="tools" data-i18n="tab_tools" onclick="openTab('tools', this)">5. Ferramentas</button>
-  <button data-tab="jobs" data-i18n="tab_jobs" onclick="openTab('jobs', this)">6. Fila &amp; Logs</button>
+  <button data-tab="chat" data-i18n="tab_chat" onclick="openTab('chat', this)">2. Chat &amp; Prompt IA</button>
+  <button data-tab="models" data-i18n="tab_models" onclick="openTab('models', this)">3. Modelos (API)</button>
+  <button data-tab="images" data-i18n="tab_images" onclick="openTab('images', this)">4. Imagens &amp; Flux</button>
+  <button data-tab="video" data-i18n="tab_video" onclick="openTab('video', this)">5. Vídeo</button>
+  <button data-tab="workflows" data-i18n="tab_workflows" onclick="openTab('workflows', this)">6. Workflows &amp; Ferramentas</button>
+  <button data-tab="history" data-i18n="tab_history" onclick="openTab('history', this)">7. Histórico &amp; Fila</button>
 </nav>
 
 <main>
@@ -778,18 +920,67 @@ HTML_TEMPLATE = """<!doctype html>
         <div id="hwWarnings"></div>
       </div>
       <div class="card">
-        <h2 data-i18n="svc_title">Serviços Locais (Loopback)</h2>
+        <h2 data-i18n="svc_title">Serviços Locais &amp; Revezamento de VRAM</h2>
         <div id="svcList">Verificando...</div>
         <div class="row" style="margin-top:12px">
-          <button class="btn sec" data-i18n="btn_free_cache" onclick="freeVram(false)">Limpar cache VRAM ComfyUI</button>
-          <button class="btn sec" data-i18n="btn_unload" onclick="freeVram(true)">Descarregar modelos VRAM</button>
+          <button class="btn sec sm" data-i18n="btn_free_cache" onclick="freeVram(false)">Limpar cache ComfyUI</button>
+          <button class="btn sec sm" data-i18n="btn_unload" onclick="freeVram(true)">Descarregar ComfyUI</button>
+          <button class="btn sec sm" data-i18n="btn_unload_llm" onclick="unloadOllama()">Descarregar Ollama VRAM</button>
         </div>
-        <p class="muted" style="margin-top:10px" data-i18n="vram_tip">Dica: liberar cache VRAM entre gerações evita o erro de VRAM insuficiente na 2ª imagem em placas de 4–8 GB.</p>
+        <p class="muted" style="margin-top:10px" data-i18n="vram_tip">Modo Revezamento (VRAM Relay): descarrega o Ollama antes do ComfyUI e vice-versa para rodar LLMs + Imagens/Vídeo sem estourar placas de 4–8 GB.</p>
       </div>
     </div>
   </section>
 
-  <!-- TAB 2: MODELS (OLLAMA API + HUGGING FACE API + PACKS) -->
+  <!-- TAB 2: LOCAL CHAT & PROMPT ASSISTANT -->
+  <section id="tab-chat" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2 data-i18n="chat_title">Chat Local (Ollama / llama.cpp / LM Studio)</h2>
+        <div class="row">
+          <div>
+            <label>Backend LLM</label>
+            <select id="llmBackend" onchange="loadLlmModels()">
+              <option value="ollama">Ollama (127.0.0.1:11434)</option>
+              <option value="openai">OpenAI-compatible / llama-server (127.0.0.1:8081)</option>
+            </select>
+          </div>
+          <div>
+            <label>Modelo</label>
+            <select id="llmModel"></select>
+          </div>
+        </div>
+        <div id="chatBox" class="chat-box"><span class="muted">Converse localmente com privacidade total em loopback.</span></div>
+        <div class="row">
+          <input id="chatInput" placeholder="Digite sua mensagem..." onkeydown="if(event.key==='Enter')sendChat()">
+          <button class="btn" style="flex:0 0 auto" onclick="sendChat()">Enviar</button>
+          <button class="btn sec" style="flex:0 0 auto" onclick="clearChat()">Limpar</button>
+        </div>
+        <label class="check"><input type="checkbox" id="chatRelay" checked> <span data-i18n="chk_relay_llm">Modo Revezamento: liberar VRAM do ComfyUI antes do chat</span></label>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="enh_title">✨ Melhorador de Prompts (PT-BR → EN otimizado)</h2>
+        <label>Ideia curta (em qualquer idioma)</label>
+        <textarea id="enhIdea" placeholder="Ex: barco de papel vermelho numa poça de chuva à noite com reflexos neon"></textarea>
+        <div class="row">
+          <div><label>Modo</label><select id="enhMode"><option value="image">Imagem (SD/SDXL/Flux)</option><option value="video">Vídeo (Wan/LTX/MiniMax)</option></select></div>
+          <div><label>Estilo</label><select id="enhStyle"><option>cinematic</option><option>photorealistic</option><option>anime</option><option>watercolour illustration</option><option>3d render</option></select></div>
+        </div>
+        <button class="btn" style="margin-top:8px;width:100%" onclick="runEnhanceWorkbench()">✨ Expandir Prompt com LLM Local</button>
+        <label>Prompt Positivo</label>
+        <textarea id="enhPos"></textarea>
+        <label>Prompt Negativo</label>
+        <input id="enhNeg">
+        <div class="row" style="margin-top:8px">
+          <button class="btn sec sm" onclick="sendEnhancedTo('image')">→ Usar em Imagens</button>
+          <button class="btn sec sm" onclick="sendEnhancedTo('video')">→ Usar em Vídeo</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: MODELS (API) -->
   <section id="tab-models" class="tab">
     <div class="grid2">
       <div class="card">
@@ -809,7 +1000,7 @@ HTML_TEMPLATE = """<!doctype html>
         <label data-i18n="lbl_store">Pasta de modelos externa do ComfyUI (--store)</label>
         <input id="storeDir" placeholder="Ex: /caminho/externo/ComfyUI/models">
         <div class="row" style="margin-top:8px">
-          <input id="hfQuery" placeholder="Buscar: sd15, sdxl, wan 2.1, ltx, qwen3 gguf...">
+          <input id="hfQuery" placeholder="Buscar: sd15, sdxl, flux gguf, wan 2.1, ltx...">
           <select id="hfKind" style="max-width:130px">
             <option value="all">Todos / All</option>
             <option value="gguf">GGUF</option>
@@ -826,24 +1017,26 @@ HTML_TEMPLATE = """<!doctype html>
 
     <div class="card">
       <h2 data-i18n="packs_title">Pacotes Curados Verificados (SHA-256 + Revisão Fixada)</h2>
-      <p class="muted" data-i18n="packs_sub">Preencha a pasta externa do ComfyUI acima e aceite a licença para instalar com retomada automática (resumable download) ou verificar integridade.</p>
       <label class="check"><input type="checkbox" id="packAcceptExp"> <span data-i18n="chk_pack_exp">Autorizo pacotes experimentais (Wan 2.1, LTX-Video, MiniMax H3).</span></label>
       <div id="packsList" class="grid"></div>
     </div>
   </section>
 
-  <!-- TAB 3: IMAGES & CONTINUOUS GENERATION -->
+  <!-- TAB 4: IMAGES, LORA, ANCHOR CONTINUITY & FLUX -->
   <section id="tab-images" class="tab">
     <div class="grid2">
       <div class="card">
-        <h2 data-i18n="img_title">Estúdio de Imagens &amp; Geração Contínua</h2>
-        <label>Checkpoint (.safetensors)</label>
+        <h2 data-i18n="img_title">Estúdio de Imagens, Contínuo &amp; LoRAs</h2>
         <div class="row">
-          <select id="imgCkpt"></select>
-          <button class="btn sec sm" style="flex:0 0 auto" onclick="loadComfyModels()">↻</button>
+          <div><label>Checkpoint (.safetensors)</label><select id="imgCkpt"></select></div>
+          <div><label>LoRA opcional</label><select id="imgLora"><option value="">(nenhum / none)</option></select></div>
+          <div style="max-width:95px"><label>Força LoRA</label><input id="imgLoraStr" type="number" step="0.05" value="0.8"></div>
         </div>
         <label data-i18n="lbl_img_prompt">Prompt (para storyboard contínuo, coloque 1 prompt por linha)</label>
-        <textarea id="imgPrompt" placeholder="A red origami boat floating in a puddle, watercolour illustration"></textarea>
+        <div class="row" style="align-items:stretch">
+          <textarea id="imgPrompt" placeholder="A red origami boat floating in a puddle, watercolour illustration"></textarea>
+          <button class="btn sec sm" style="flex:0 0 auto" onclick="quickEnhanceField('imgPrompt','imgNeg','image')">✨ Melhorar</button>
+        </div>
         <label data-i18n="lbl_neg">Prompt negativo</label>
         <input id="imgNeg" value="blurry, low quality, deformed, watermark">
         <div class="pills">
@@ -868,30 +1061,52 @@ HTML_TEMPLATE = """<!doctype html>
         <div class="row">
           <div><label>Sampler</label><select id="imgSampler"><option>euler</option><option>euler_ancestral</option><option>dpmpp_2m</option><option>dpmpp_2m_sde</option><option>uni_pc</option></select></div>
           <div><label>Scheduler</label><select id="imgSched"><option>normal</option><option>karras</option><option>simple</option><option>sgm_uniform</option></select></div>
-          <div><label>Init image</label><input id="imgInit" placeholder="ComfyUI input/ file"></div>
+          <div><label>Init / Anchor</label><input id="imgInit" placeholder="ComfyUI input/ file"></div>
         </div>
-        <label data-i18n="lbl_upload_init">Ou enviar imagem local para Img2Img</label>
-        <input type="file" id="imgUpload" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'imgInit')">
-        <label class="check"><input type="checkbox" id="imgChain" checked> <span data-i18n="chk_chain">Encadeamento contínuo Img2Img (--chain: frame N alimenta frame N+1)</span></label>
-        <label class="check"><input type="checkbox" id="imgTiled"> <span data-i18n="chk_tiled">Usar VAEDecodeTiled (recomendado em GPUs de 4–8 GB ou &gt;512 px)</span></label>
-        <label class="check"><input type="checkbox" id="imgFree" checked> <span data-i18n="chk_free">Liberar cache VRAM entre frames (evita erro na 2ª imagem)</span></label>
-        <label class="check"><input type="checkbox" id="imgVideo"> <span data-i18n="chk_mkvid">Montar vídeo MP4 com os frames gerados (8 FPS)</span></label>
+        <input type="file" id="imgUpload" accept="image/png,image/jpeg,image/webp" style="margin-top:6px" onchange="uploadLocalRef(this, 'imgInit')">
+        <label class="check"><input type="checkbox" id="imgChain" checked> <span data-i18n="chk_chain">Encadeamento contínuo Img2Img (--chain)</span></label>
+        <label class="check"><input type="checkbox" id="imgAnchorFirst" checked> <span data-i18n="chk_anchor">Âncora de identidade no frame 1 (evita deriva em séries longas)</span></label>
+        <label class="check"><input type="checkbox" id="imgTiled"> <span data-i18n="chk_tiled">Usar VAEDecodeTiled (GPUs 4–8 GB ou &gt;512 px)</span></label>
+        <label class="check"><input type="checkbox" id="imgFree" checked> <span data-i18n="chk_free">Liberar cache VRAM entre frames</span></label>
+        <label class="check"><input type="checkbox" id="imgRelay" checked> <span data-i18n="chk_relay">Modo Revezamento: descarregar Ollama antes do ComfyUI</span></label>
+        <label class="check"><input type="checkbox" id="imgVideo"> <span data-i18n="chk_mkvid">Montar MP4 com os frames gerados (8 FPS)</span></label>
         <label class="check"><input type="checkbox" id="imgLowMem"> <span data-i18n="chk_lowmem">Permitir tentativa com pouca VRAM (--allow-low-memory)</span></label>
         <div class="row" style="margin-top:8px">
           <button class="btn" data-i18n="btn_gen_img" onclick="generateImages()">Gerar Imagens</button>
           <button class="btn sec" data-i18n="btn_copy_cli" onclick="copyImageCli()">Copiar CLI</button>
         </div>
+
+        <details>
+          <summary>Flux / SD3.5 GGUF &amp; FP8 (DualCLIPLoader)</summary>
+          <div class="row" style="margin-top:8px">
+            <div><label>UNET / GGUF</label><input id="fluxUnet" placeholder="flux1-dev-Q4_K_S.gguf"></div>
+            <div><label>Loader</label><select id="fluxLoader"><option value="gguf">UnetLoaderGGUF</option><option value="unet">UNETLoader</option></select></div>
+          </div>
+          <div class="row">
+            <div><label>CLIP 1</label><input id="fluxClip1" value="clip_l.safetensors"></div>
+            <div><label>CLIP 2</label><input id="fluxClip2" value="t5xxl_fp8_e4m3fn_scaled.safetensors"></div>
+            <div><label>VAE</label><input id="fluxVae" value="ae.safetensors"></div>
+          </div>
+          <div class="row">
+            <div><label>W</label><input id="fluxW" type="number" value="1024"></div>
+            <div><label>H</label><input id="fluxH" type="number" value="1024"></div>
+            <div><label>Steps</label><input id="fluxSteps" type="number" value="20"></div>
+            <div><label>Guidance</label><input id="fluxGuid" type="number" step="0.5" value="3.5"></div>
+          </div>
+          <button class="btn sm" style="margin-top:8px" onclick="generateFlux()">Gerar com Flux</button>
+        </details>
       </div>
 
       <div class="card">
-        <h2 data-i18n="gallery_title">Galeria &amp; Resultado</h2>
+        <h2 data-i18n="gallery_title">Galeria &amp; Progresso ao Vivo (WebSocket)</h2>
         <div id="imgStatus" class="muted">Nenhuma geração iniciada nesta sessão.</div>
+        <div id="imgProgWrap" class="prog-wrap" style="display:none"><div id="imgProgBar" class="prog-bar" style="width:0%"></div></div>
         <div id="imgGallery" class="gallery"></div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 4: VIDEO STUDIO -->
+  <!-- TAB 5: VIDEO STUDIO -->
   <section id="tab-video" class="tab">
     <div class="grid2">
       <div class="card">
@@ -904,7 +1119,10 @@ HTML_TEMPLATE = """<!doctype html>
           <option value="minimax-h3">MiniMax H3 AV (Fixed · Audio+Video · 12+ GB)</option>
         </select>
         <label>Prompt</label>
-        <textarea id="vidPrompt" placeholder="A red paper boat drifting smoothly across a puddle in soft morning rain, cinematic lighting"></textarea>
+        <div class="row" style="align-items:stretch">
+          <textarea id="vidPrompt" placeholder="A red paper boat drifting smoothly across a puddle in soft morning rain"></textarea>
+          <button class="btn sec sm" style="flex:0 0 auto" onclick="quickEnhanceField('vidPrompt','vidNeg','video')">✨ Melhorar</button>
+        </div>
         <label data-i18n="lbl_neg">Prompt negativo</label>
         <input id="vidNeg" value="blurry, low quality, distorted, watermark">
         <div class="row">
@@ -924,9 +1142,9 @@ HTML_TEMPLATE = """<!doctype html>
           <div><label>CLIP Device</label><select id="vidClipDev"><option value="cpu">CPU (saves VRAM)</option><option value="default">GPU (default)</option></select></div>
           <div><label>Reference image</label><input id="vidRef" placeholder="ComfyUI input/ file"></div>
         </div>
-        <label data-i18n="lbl_upload_ref">Ou enviar imagem local como referência / primeiro frame</label>
-        <input type="file" id="vidUpload" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'vidRef')">
+        <input type="file" id="vidUpload" accept="image/png,image/jpeg,image/webp" style="margin-top:6px" onchange="uploadLocalRef(this, 'vidRef')">
         <label class="check"><input type="checkbox" id="vidTiled" checked> <span data-i18n="chk_vtiled">Usar VAEDecodeTiled (reduz picos de VRAM)</span></label>
+        <label class="check"><input type="checkbox" id="vidRelay" checked> <span data-i18n="chk_relay">Modo Revezamento: descarregar Ollama antes do vídeo</span></label>
         <label class="check"><input type="checkbox" id="vidExp"> <span data-i18n="chk_vexp">Autorizo backend experimental (--allow-experimental)</span></label>
         <label class="check"><input type="checkbox" id="vidLowMem"> <span data-i18n="chk_lowmem">Permitir tentativa com pouca VRAM (--allow-low-memory)</span></label>
         <div class="row" style="margin-top:8px">
@@ -938,51 +1156,91 @@ HTML_TEMPLATE = """<!doctype html>
 
       <div class="card">
         <h2 data-i18n="vid_diag_title">Diagnóstico Preflight &amp; Player</h2>
-        <div id="vidPreflight" class="muted">Clique em "Verificar Nós &amp; Pesos" antes de renderizar para ver exatamente o que está instalado ou faltando no ComfyUI.</div>
+        <div id="vidPreflight" class="muted">Clique em "Verificar Nós &amp; Pesos" antes de renderizar.</div>
         <div id="vidStatus" class="muted" style="margin-top:10px"></div>
+        <div id="vidProgWrap" class="prog-wrap" style="display:none"><div id="vidProgBar" class="prog-bar" style="width:0%"></div></div>
         <div id="vidPlayer" style="margin-top:12px"></div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 5: TOOLS -->
-  <section id="tab-tools" class="tab">
+  <!-- TAB 6: WORKFLOWS, PIPELINES, RAG & TTS -->
+  <section id="tab-workflows" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2 data-i18n="wf_title">Importador de Workflows ComfyUI (API JSON)</h2>
+        <label>Cole o JSON (Export API no ComfyUI) ou selecione arquivo</label>
+        <input type="file" accept=".json" onchange="loadWfFile(this)">
+        <textarea id="wfJson" style="margin-top:6px;min-height:110px" placeholder='{"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"..."}}}'></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn sec" onclick="inspectWorkflow()">Extrair Campos &amp; Preflight</button>
+          <button class="btn" onclick="runWorkflow()">Executar Workflow</button>
+        </div>
+        <div id="wfFields" style="margin-top:10px"></div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="pipe_title">Pipeline 1-Clique: Ideia → Storyboard → Vídeo MP4</h2>
+        <label>Descreva sua história</label>
+        <textarea id="pipeIdea" placeholder="Um robô explorando uma floresta iluminada por vaga-lumes ao entardecer"></textarea>
+        <div class="row">
+          <div><label>Cenas (frames)</label><input id="pipeFrames" type="number" min="2" max="16" value="4"></div>
+          <div><label>Estilo</label><input id="pipeStyle" value="cinematic"></div>
+        </div>
+        <button class="btn" style="margin-top:8px;width:100%" onclick="runStoryboardPipe()">Rodar Pipeline Storyboard → MP4</button>
+        <div id="pipeStatus" class="muted" style="margin-top:8px"></div>
+      </div>
+    </div>
+
     <div class="grid">
       <div class="card">
-        <h2 data-i18n="tool_code_title">Programação Local (OpenCode + Ollama)</h2>
-        <label>Modelo Ollama</label>
-        <input id="codeModel" value="qwen3:1.7b">
-        <label>Pasta do projeto</label>
-        <input id="codeDir" value="./meu-projeto">
-        <button class="btn sec sm" style="margin-top:8px" onclick="copyText(`python community.py code ${document.getElementById('codeDir').value} --model ${document.getElementById('codeModel').value}`)">Copiar comando OpenCode</button>
+        <h2>📚 Perguntas sobre Documentos Offline (RAG)</h2>
+        <label>Caminhos (.txt, .md, .pdf ou pasta — 1 por linha)</label>
+        <textarea id="ragPaths" placeholder="notas.md&#10;manual.pdf"></textarea>
+        <label>Pergunta</label>
+        <input id="ragQuestion" placeholder="Quais são os requisitos principais?">
+        <button class="btn sm" style="margin-top:8px" onclick="runDocsQa()">Perguntar ao LLM Local</button>
+        <pre id="ragAnswer" style="margin-top:8px;display:none"></pre>
       </div>
       <div class="card">
-        <h2 data-i18n="tool_pdf_title">Mesclar PDFs Offline (pypdf)</h2>
-        <label>Arquivo PDF de saída (novo)</label>
+        <h2>🎙️ Narração Local Leve (Piper ONNX / SAPI / espeak)</h2>
+        <label>Texto para narrar</label>
+        <textarea id="ttsText" placeholder="Olá! Esta narração foi gerada 100% localmente."></textarea>
+        <div class="row">
+          <div><label>Motor</label><select id="ttsEngine"><option value="auto">auto</option><option value="piper">piper (ONNX)</option><option value="sapi">sapi (Windows)</option><option value="espeak">espeak-ng</option></select></div>
+          <div><label>Saída (.wav)</label><input id="ttsOut" placeholder="narracao.wav"></div>
+        </div>
+        <label>Modelo .onnx (apenas para Piper)</label>
+        <input id="ttsVoice" placeholder="/caminho/pt_BR-faber-medium.onnx">
+        <button class="btn sm" style="margin-top:8px" onclick="runSpeak()">Gerar Áudio WAV</button>
+        <div id="ttsMsg" class="muted" style="margin-top:6px"></div>
+      </div>
+      <div class="card">
+        <h2>📄 Mesclar PDFs &amp; Atalhos CLI</h2>
+        <label>PDF de saída (novo)</label>
         <input id="pdfOut" placeholder="combinado.pdf">
-        <label>PDFs de entrada (1 caminho por linha)</label>
+        <label>PDFs de entrada (1 por linha)</label>
         <textarea id="pdfIns" placeholder="parte1.pdf&#10;parte2.pdf"></textarea>
         <button class="btn sm" style="margin-top:8px" onclick="mergePdfUi()">Mesclar PDFs</button>
         <div id="pdfMsg" class="muted" style="margin-top:6px"></div>
       </div>
-      <div class="card">
-        <h2 data-i18n="tool_stt_title">Transcrição Local (Faster-Whisper)</h2>
-        <label>Arquivo de áudio/vídeo</label>
-        <input id="sttFile" value="audio.wav">
-        <div class="row">
-          <div><label>Modelo</label><select id="sttModel"><option>tiny</option><option selected>small</option><option>medium</option><option>large-v3</option></select></div>
-          <div><label>Device</label><select id="sttDev"><option selected>auto</option><option>cpu</option><option>cuda</option></select></div>
-          <div><label>Idioma</label><input id="sttLang" value="pt"></div>
-        </div>
-        <button class="btn sec sm" style="margin-top:8px" onclick="copyText(`python community.py transcribe ${document.getElementById('sttFile').value} --model ${document.getElementById('sttModel').value} --device ${document.getElementById('sttDev').value} --language ${document.getElementById('sttLang').value}`)">Copiar comando Transcribe</button>
-      </div>
     </div>
   </section>
 
-  <!-- TAB 6: JOBS -->
-  <section id="tab-jobs" class="tab">
+  <!-- TAB 7: HISTORY & JOBS -->
+  <section id="tab-history" class="tab">
     <div class="card">
-      <h2 data-i18n="jobs_title">Tarefas em Segundo Plano (Downloads, Imagens e Vídeos)</h2>
+      <h2 data-i18n="hist_title">Histórico Persistente (SQLite Local) &amp; Comparação</h2>
+      <div class="row">
+        <input id="histQuery" placeholder="Filtrar por prompt ou modelo...">
+        <select id="histKind" style="max-width:150px"><option value="">Todos</option><option value="image">image</option><option value="flux">flux</option><option value="video">video</option><option value="workflow">workflow</option></select>
+        <button class="btn sec sm" style="flex:0 0 auto" onclick="loadHistory()">Buscar</button>
+      </div>
+      <div id="compareBox" class="grid2" style="margin-top:10px;display:none"></div>
+      <div id="histList" style="margin-top:10px" class="muted">Carregando histórico...</div>
+    </div>
+    <div class="card">
+      <h2 data-i18n="jobs_title">Fila de Tarefas em Segundo Plano</h2>
       <div id="jobsList" class="muted">Nenhuma tarefa registrada ainda.</div>
     </div>
   </section>
@@ -992,73 +1250,52 @@ HTML_TEMPLATE = """<!doctype html>
 const TOKEN = "__COMMUNITY_TOKEN__";
 let lang = "pt";
 let lastHardware = null;
+let chatHistory = [];
+let compareSlots = [];
+let histCache = {};
 
 const I18N = {
   pt: {
     btn_stop: "■ Parar ComfyUI", btn_refresh: "↻ Atualizar",
-    tab_dash: "1. Painel & GPU", tab_models: "2. Modelos (API)", tab_images: "3. Imagens & Contínuo",
-    tab_video: "4. Vídeo", tab_tools: "5. Ferramentas", tab_jobs: "6. Fila & Logs",
+    tab_dash: "1. Painel & GPU", tab_chat: "2. Chat & Prompt IA", tab_models: "3. Modelos (API)",
+    tab_images: "4. Imagens & Flux", tab_video: "5. Vídeo", tab_workflows: "6. Workflows & Ferramentas", tab_history: "7. Histórico & Fila",
     hw_title: "Hardware & Otimização Multi-GPU", lbl_comfy_flags: "Flags recomendadas para iniciar o ComfyUI",
     lbl_ollama_env: "Variáveis recomendadas para o Ollama", btn_apply_hw: "Aplicar perfil da minha GPU nas abas",
-    svc_title: "Serviços Locais (Loopback)", btn_free_cache: "Limpar cache VRAM ComfyUI", btn_unload: "Descarregar modelos VRAM",
-    vram_tip: "Dica: liberar cache VRAM entre gerações evita o erro de VRAM insuficiente na 2ª imagem em placas de 4–8 GB.",
+    svc_title: "Serviços Locais & Revezamento de VRAM", btn_free_cache: "Limpar cache ComfyUI", btn_unload: "Descarregar ComfyUI", btn_unload_llm: "Descarregar Ollama VRAM",
+    chat_title: "Chat Local (Ollama / llama.cpp / LM Studio)", enh_title: "✨ Melhorador de Prompts (PT-BR → EN otimizado)",
     ollama_title: "Ollama — Modelos Locais & Pull via API", btn_pull: "Baixar via API",
-    ollama_cat: "Catálogo recomendado para sua GPU", ollama_inst: "Instalados no Ollama",
-    hf_title: "Hugging Face Hub API — Buscar & Baixar Pesos", lbl_store: "Pasta de modelos externa do ComfyUI (--store)",
-    btn_search_hf: "Buscar HF", chk_lic: "Confirmo que revisei e aceito a licença do modelo antes de baixar.",
+    hf_title: "Hugging Face Hub API — Buscar & Baixar Pesos", btn_search_hf: "Buscar HF",
     packs_title: "Pacotes Curados Verificados (SHA-256 + Revisão Fixada)",
-    packs_sub: "Preencha a pasta externa do ComfyUI acima e aceite a licença para instalar com retomada automática ou verificar integridade.",
-    chk_pack_exp: "Autorizo pacotes experimentais (Wan 2.1, LTX-Video, MiniMax H3).",
-    img_title: "Estúdio de Imagens & Geração Contínua", lbl_img_prompt: "Prompt (para storyboard contínuo, coloque 1 prompt por linha)",
-    lbl_neg: "Prompt negativo", lbl_upload_init: "Ou enviar imagem local para Img2Img",
-    chk_chain: "Encadeamento contínuo Img2Img (--chain: frame N alimenta frame N+1)",
-    chk_tiled: "Usar VAEDecodeTiled (recomendado em GPUs de 4–8 GB ou >512 px)",
-    chk_free: "Liberar cache VRAM entre frames (evita erro na 2ª imagem)",
-    chk_mkvid: "Montar vídeo MP4 com os frames gerados (8 FPS)",
-    chk_lowmem: "Permitir tentativa com pouca VRAM (--allow-low-memory)",
-    btn_gen_img: "Gerar Imagens", btn_copy_cli: "Copiar CLI", gallery_title: "Galeria & Resultado",
-    vid_title: "Estúdio de Vídeo Local (Multi-Backend)", lbl_upload_ref: "Ou enviar imagem local como referência / primeiro frame",
-    chk_vtiled: "Usar VAEDecodeTiled (reduz picos de VRAM)", chk_vexp: "Autorizo backend experimental (--allow-experimental)",
-    btn_preflight: "1. Verificar Nós & Pesos", btn_gen_vid: "2. Gerar Vídeo", vid_diag_title: "Diagnóstico Preflight & Player",
-    tool_code_title: "Programação Local (OpenCode + Ollama)", tool_pdf_title: "Mesclar PDFs Offline (pypdf)",
-    tool_stt_title: "Transcrição Local (Faster-Whisper)", jobs_title: "Tarefas em Segundo Plano (Downloads, Imagens e Vídeos)",
+    img_title: "Estúdio de Imagens, Contínuo & LoRAs", btn_gen_img: "Gerar Imagens", btn_copy_cli: "Copiar CLI",
+    gallery_title: "Galeria & Progresso ao Vivo (WebSocket)", vid_title: "Estúdio de Vídeo Local (Multi-Backend)",
+    btn_preflight: "1. Verificar Nós & Pesos", btn_gen_vid: "2. Gerar Vídeo",
+    wf_title: "Importador de Workflows ComfyUI (API JSON)", pipe_title: "Pipeline 1-Clique: Ideia → Storyboard → Vídeo MP4",
+    hist_title: "Histórico Persistente (SQLite Local) & Comparação", jobs_title: "Fila de Tarefas em Segundo Plano",
   },
   en: {
     btn_stop: "■ Stop ComfyUI", btn_refresh: "↻ Refresh",
-    tab_dash: "1. Dashboard & GPU", tab_models: "2. Models (API)", tab_images: "3. Images & Continuous",
-    tab_video: "4. Video", tab_tools: "5. Tools", tab_jobs: "6. Queue & Logs",
+    tab_dash: "1. Dashboard & GPU", tab_chat: "2. Chat & Prompt AI", tab_models: "3. Models (API)",
+    tab_images: "4. Images & Flux", tab_video: "5. Video", tab_workflows: "6. Workflows & Tools", tab_history: "7. History & Queue",
     hw_title: "Hardware & Multi-GPU Optimization", lbl_comfy_flags: "Recommended ComfyUI launch flags",
     lbl_ollama_env: "Recommended Ollama environment variables", btn_apply_hw: "Apply my GPU profile to forms",
-    svc_title: "Local Services (Loopback)", btn_free_cache: "Clear ComfyUI VRAM Cache", btn_unload: "Unload VRAM Models",
-    vram_tip: "Tip: clearing VRAM cache between generations prevents false VRAM errors on image #2 on 4–8 GB GPUs.",
+    svc_title: "Local Services & VRAM Relay", btn_free_cache: "Clear ComfyUI Cache", btn_unload: "Unload ComfyUI", btn_unload_llm: "Unload Ollama VRAM",
+    chat_title: "Local Chat (Ollama / llama.cpp / LM Studio)", enh_title: "✨ Prompt Enhancer (Any Language → Optimized EN)",
     ollama_title: "Ollama — Local Models & API Pull", btn_pull: "Pull via API",
-    ollama_cat: "Recommended catalog for your GPU", ollama_inst: "Installed in Ollama",
-    hf_title: "Hugging Face Hub API — Search & Verified Download", lbl_store: "External ComfyUI models directory (--store)",
-    btn_search_hf: "Search HF", chk_lic: "I confirm I reviewed and accept the model license before downloading.",
+    hf_title: "Hugging Face Hub API — Search & Verified Download", btn_search_hf: "Search HF",
     packs_title: "Curated Verified Model Packs (SHA-256 + Pinned Revision)",
-    packs_sub: "Enter your external ComfyUI models directory above and accept the license to install with resume support or verify checksums.",
-    chk_pack_exp: "Allow experimental packs (Wan 2.1, LTX-Video, MiniMax H3).",
-    img_title: "Image & Continuous Generation Studio", lbl_img_prompt: "Prompt (for storyboard continuity, put 1 prompt per line)",
-    lbl_neg: "Negative prompt", lbl_upload_init: "Or upload a local image for Img2Img",
-    chk_chain: "Continuous Img2Img chaining (--chain: frame N feeds frame N+1)",
-    chk_tiled: "Use VAEDecodeTiled (recommended for 4–8 GB GPUs or >512 px)",
-    chk_free: "Clear VRAM cache between frames (prevents image #2 error)",
-    chk_mkvid: "Assemble continuous frames into MP4 video (8 FPS)",
-    chk_lowmem: "Allow low-VRAM attempt (--allow-low-memory)",
-    btn_gen_img: "Generate Images", btn_copy_cli: "Copy CLI", gallery_title: "Gallery & Output",
-    vid_title: "Local Video Studio (Multi-Backend)", lbl_upload_ref: "Or upload a local reference / start frame",
-    chk_vtiled: "Use VAEDecodeTiled (reduces VRAM peaks)", chk_vexp: "Allow experimental backend (--allow-experimental)",
-    btn_preflight: "1. Preflight Check", btn_gen_vid: "2. Generate Video", vid_diag_title: "Preflight Diagnostics & Player",
-    tool_code_title: "Local Coding (OpenCode + Ollama)", tool_pdf_title: "Offline PDF Merge (pypdf)",
-    tool_stt_title: "Local Transcription (Faster-Whisper)", jobs_title: "Background Jobs (Downloads, Images, Video)",
+    img_title: "Image Studio, Continuous & LoRAs", btn_gen_img: "Generate Images", btn_copy_cli: "Copy CLI",
+    gallery_title: "Gallery & Live Progress (WebSocket)", vid_title: "Local Video Studio (Multi-Backend)",
+    btn_preflight: "1. Preflight Check", btn_gen_vid: "2. Generate Video",
+    wf_title: "ComfyUI API Workflow Importer (JSON)", pipe_title: "1-Click Pipeline: Idea → Storyboard → MP4 Video",
+    hist_title: "Persistent Local History (SQLite) & Compare", jobs_title: "Background Job Queue",
   }
 };
 
 function applyI18n() {
   const dict = I18N[lang] || I18N.pt;
   document.querySelectorAll("[data-i18n]").forEach(el => {
-    const key = el.getAttribute("data-i18n");
-    if (dict[key]) el.textContent = dict[key];
+    const k = el.getAttribute("data-i18n");
+    if (dict[k]) el.textContent = dict[k];
   });
 }
 
@@ -1068,6 +1305,7 @@ function openTab(id, btn) {
   document.getElementById("tab-" + id).classList.add("active");
   if (btn) btn.classList.add("active");
   else document.querySelector(`nav button[data-tab="${id}"]`)?.classList.add("active");
+  if (id === "history") loadHistory();
 }
 
 function toggleLang() {
@@ -1084,26 +1322,18 @@ function setImgSize(w, h) {
 }
 
 function copyText(text) {
-  navigator.clipboard?.writeText(text).then(() => alert("Copied:\n" + text)).catch(() => prompt("CLI command:", text));
+  navigator.clipboard?.writeText(text).then(() => alert("Copied:\\n" + text)).catch(() => prompt("CLI:", text));
 }
 
-async function apiGet(path) {
-  const res = await fetch(path);
-  return await res.json();
-}
-
+async function apiGet(path) { return await (await fetch(path)).json(); }
 async function apiPost(path, body) {
-  const res = await fetch(path, {
+  return await (await fetch(path, {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-Community-Token": TOKEN},
     body: JSON.stringify(body || {})
-  });
-  return await res.json();
+  })).json();
 }
-
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
-}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
 
 function applyHardwarePreset() {
   if (!lastHardware) return;
@@ -1113,17 +1343,14 @@ function applyHardwarePreset() {
   document.getElementById("imgH").value = img.height || 512;
   document.getElementById("imgSteps").value = img.steps || 20;
   document.getElementById("imgTiled").checked = Boolean(img.tiled_vae);
-  if (vid.backend) {
-    document.getElementById("vidBackend").value = vid.backend;
-    applyVideoDefaults();
-  }
+  if (vid.backend) { document.getElementById("vidBackend").value = vid.backend; applyVideoDefaults(); }
   document.getElementById("vidW").value = vid.width || 640;
   document.getElementById("vidH").value = vid.height || 384;
   document.getElementById("vidFrames").value = vid.frames || 33;
   document.getElementById("vidSteps").value = vid.steps || 20;
   document.getElementById("vidClipDev").value = vid.clip_device || "cpu";
   document.getElementById("vidTiled").checked = Boolean(vid.tiled_vae);
-  alert(lang === "pt" ? "Perfil da GPU aplicado nas abas de Imagem e Vídeo." : "GPU profile applied to Image and Video forms.");
+  alert(lang === "pt" ? "Perfil da GPU aplicado." : "GPU profile applied.");
 }
 
 async function refreshAll() {
@@ -1141,38 +1368,117 @@ async function refreshAll() {
     document.getElementById("comfyFlags").textContent = "python main.py " + (hw.comfyui_args || []).join(" ");
     document.getElementById("ollamaEnv").textContent = Object.entries(hw.ollama_env || {}).map(([k,v]) => `${k}=${v}`).join("\\n");
     document.getElementById("hwWarnings").innerHTML = (hw.warnings || []).map(w => `<p class="badge b-warn" style="display:block;margin:6px 0;white-space:normal">${esc(w)}</p>`).join("");
-    document.getElementById("imgTiled").checked = Boolean(hw.image_defaults?.tiled_vae);
-
     const q = h.queue || {running:0, pending:0};
     const imgOn = Boolean(h.services?.images?.reachable);
     document.getElementById("queuePill").textContent = imgOn ? `ComfyUI: ${q.running} run / ${q.pending} queue` : "ComfyUI: offline";
-
     const svcs = Object.entries(h.services || {}).map(([name, info]) =>
       `<tr><td><b>${esc(name)}</b></td><td>${esc(info.url)}</td><td><span class="badge ${info.reachable ? 'b-ok' : 'b-err'}">${info.reachable ? 'ONLINE' : 'offline'}</span></td></tr>`
     ).join("");
     document.getElementById("svcList").innerHTML = `<table><tr><th>Service</th><th>Loopback</th><th>Status</th></tr>${svcs}</table>`;
   }
   loadComfyModels();
+  loadLlmModels();
   loadOllama();
   loadPacks();
   refreshJobs();
 }
 
+async function unloadOllama() {
+  const res = await apiPost("/api/llm/unload", {});
+  alert(res.ok ? `VRAM Relay: unloaded [${(res.unloaded||[]).join(", ") || "none"}]` : res.error);
+  refreshAll();
+}
 async function interruptComfy() {
   const res = await apiPost("/api/comfyui/interrupt", {clear_queue: true});
-  alert(res.ok ? "ComfyUI interrupted and queue cleared." : res.error);
+  alert(res.ok ? "ComfyUI interrupted." : res.error);
   refreshAll();
+}
+async function freeVram(unload) {
+  const res = await apiPost("/api/comfyui/free", {unload_models: unload});
+  alert(res.ok ? "ComfyUI VRAM cleared." : res.error);
+  refreshAll();
+}
+
+async function loadLlmModels() {
+  const backend = document.getElementById("llmBackend").value;
+  const res = await apiGet(`/api/llm/models?backend=${encodeURIComponent(backend)}`);
+  const sel = document.getElementById("llmModel");
+  const models = res.models || [];
+  sel.innerHTML = models.length ? models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("") : `<option value="">(${backend} offline / no models)</option>`;
+}
+
+function renderChat() {
+  const box = document.getElementById("chatBox");
+  box.innerHTML = chatHistory.length
+    ? chatHistory.map(m => `<div class="msg ${m.role === 'user' ? 'user' : 'assistant'}"><b>${m.role}:</b> ${esc(m.content)}</div>`).join("")
+    : `<span class="muted">Converse localmente com privacidade total em loopback.</span>`;
+  box.scrollTop = box.scrollHeight;
+}
+function clearChat() { chatHistory = []; renderChat(); }
+async function sendChat() {
+  const inp = document.getElementById("chatInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = "";
+  chatHistory.push({role: "user", content: text});
+  renderChat();
+  const res = await apiPost("/api/llm/chat", {
+    messages: chatHistory,
+    model: document.getElementById("llmModel").value || null,
+    backend: document.getElementById("llmBackend").value,
+    relay_vram: document.getElementById("chatRelay").checked,
+  });
+  if (!res.ok) { chatHistory.push({role: "assistant", content: "Error: " + res.error}); }
+  else { chatHistory.push({role: "assistant", content: res.reply.content}); }
+  renderChat();
+}
+
+async function runEnhanceWorkbench() {
+  const idea = document.getElementById("enhIdea").value.trim();
+  if (!idea) return;
+  document.getElementById("enhPos").value = "Expanding prompt via local LLM...";
+  const res = await apiPost("/api/llm/enhance", {
+    idea, mode: document.getElementById("enhMode").value, style: document.getElementById("enhStyle").value,
+    model: document.getElementById("llmModel").value || null, backend: document.getElementById("llmBackend").value,
+    relay_vram: document.getElementById("chatRelay").checked,
+  });
+  if (!res.ok) return alert(res.error);
+  document.getElementById("enhPos").value = res.enhanced.positive;
+  document.getElementById("enhNeg").value = res.enhanced.negative;
+}
+function sendEnhancedTo(target) {
+  if (target === "image") {
+    document.getElementById("imgPrompt").value = document.getElementById("enhPos").value;
+    document.getElementById("imgNeg").value = document.getElementById("enhNeg").value;
+    openTab("images");
+  } else {
+    document.getElementById("vidPrompt").value = document.getElementById("enhPos").value;
+    document.getElementById("vidNeg").value = document.getElementById("enhNeg").value;
+    openTab("video");
+  }
+}
+async function quickEnhanceField(promptId, negId, mode) {
+  const idea = document.getElementById(promptId).value.trim();
+  if (!idea) return alert("Digite uma ideia curta primeiro.");
+  const res = await apiPost("/api/llm/enhance", {
+    idea, mode, style: "cinematic",
+    model: document.getElementById("llmModel").value || null,
+    backend: document.getElementById("llmBackend").value,
+    relay_vram: true,
+  });
+  if (!res.ok) return alert(res.error);
+  document.getElementById(promptId).value = res.enhanced.positive;
+  if (negId) document.getElementById(negId).value = res.enhanced.negative;
 }
 
 async function loadComfyModels() {
   const res = await apiGet("/api/comfyui/models");
-  const sel = document.getElementById("imgCkpt");
   const ckpts = res.models?.checkpoints || [];
-  if (ckpts.length) {
-    sel.innerHTML = ckpts.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-  } else {
-    sel.innerHTML = `<option value="v1-5-pruned-emaonly-fp16.safetensors">v1-5-pruned-emaonly-fp16.safetensors (ComfyUI offline / no weights)</option>`;
-  }
+  const loras = res.models?.loras || [];
+  document.getElementById("imgCkpt").innerHTML = ckpts.length
+    ? ckpts.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")
+    : `<option value="v1-5-pruned-emaonly-fp16.safetensors">v1-5-pruned-emaonly-fp16.safetensors (offline)</option>`;
+  document.getElementById("imgLora").innerHTML = `<option value="">(nenhum / none)</option>` + loras.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
 }
 
 async function loadOllama() {
@@ -1182,111 +1488,78 @@ async function loadOllama() {
     `<tr><td><b>${esc(m.tag)}</b><br><span class="muted">${esc(lang==="pt"?m.note_pt:m.note_en)}</span></td><td>${m.size_gib} GiB</td><td><span class="badge ${fitClass[m.fit]||'b-info'}">${esc(m.fit)}</span></td><td><button class="btn sm" onclick="pullOllama('${esc(m.tag)}')">Pull</button></td></tr>`
   ).join("");
   document.getElementById("ollamaCatalog").innerHTML = `<table><tr><th>Model</th><th>Size</th><th>GPU</th><th></th></tr>${rows}</table>`;
-  if (!res.online) {
-    document.getElementById("ollamaInstalled").innerHTML = `<span class="badge b-err">Ollama offline (127.0.0.1:11434)</span>`;
-    return;
-  }
+  if (!res.online) { document.getElementById("ollamaInstalled").innerHTML = `<span class="badge b-err">Ollama offline</span>`; return; }
   const inst = (res.installed || []).map(m =>
     `<tr><td>${esc(m.name)}</td><td>${((m.size||0)/1073741824).toFixed(2)} GiB</td><td><button class="btn danger sm" onclick="delOllama('${esc(m.name)}')">Del</button></td></tr>`
   ).join("");
   document.getElementById("ollamaInstalled").innerHTML = inst ? `<table>${inst}</table>` : `<span class="muted">No models installed.</span>`;
 }
-
 async function pullOllama(tag) {
   const model = tag || document.getElementById("ollamaPullInput").value.trim();
-  if (!model) return alert("Enter a model tag (e.g. qwen3:4b).");
+  if (!model) return;
   const res = await apiPost("/api/ollama/pull", {model});
   if (!res.ok) return alert(res.error);
-  watchJob(res.job.id, () => loadOllama());
+  watchJob(res.job.id, () => { loadOllama(); loadLlmModels(); });
 }
-
 async function delOllama(model) {
-  if (!confirm("Delete " + model + " from local Ollama?")) return;
+  if (!confirm("Delete " + model + "?")) return;
   const res = await apiPost("/api/ollama/delete", {model});
   if (!res.ok) return alert(res.error);
-  loadOllama();
+  loadOllama(); loadLlmModels();
 }
-
 async function searchHF() {
   const q = document.getElementById("hfQuery").value.trim();
   const kind = document.getElementById("hfKind").value;
   if (!q) return;
   document.getElementById("hfResults").textContent = "Querying Hugging Face Hub API...";
   const res = await apiGet(`/api/hf/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&limit=10`);
-  if (!res.ok) {
-    document.getElementById("hfResults").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`;
-    return;
-  }
+  if (!res.ok) { document.getElementById("hfResults").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`; return; }
   const rows = (res.items || []).map(i =>
     `<tr><td><b>${esc(i.repo_id)}</b><br><span class="muted">lic: ${esc(i.license)} · dl: ${i.downloads.toLocaleString()}</span></td><td><button class="btn sec sm" onclick="inspectHF('${esc(i.repo_id)}')">Files</button></td></tr>`
   ).join("");
   document.getElementById("hfResults").innerHTML = rows ? `<table>${rows}</table>` : "No results.";
 }
-
 async function inspectHF(repo) {
-  document.getElementById("hfInspect").textContent = "Reading pinned commit SHA & SHA-256 digests...";
+  document.getElementById("hfInspect").textContent = "Reading commit SHA & SHA-256...";
   const res = await apiGet(`/api/hf/inspect?repo=${encodeURIComponent(repo)}`);
-  if (!res.ok) {
-    document.getElementById("hfInspect").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`;
-    return;
-  }
+  if (!res.ok) { document.getElementById("hfInspect").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`; return; }
   const info = res.repo;
   const rows = (info.files || []).map(f => {
     const actions = [];
     if (f.sha256) actions.push(`<button class="btn sm" onclick="downloadHF('${esc(info.repo_id)}','${esc(f.rfilename)}','${esc(f.category)}')">Download (${esc(f.category)})</button>`);
     if (f.ollama_pull_hint) actions.push(`<button class="btn sec sm" onclick="pullOllama('${esc(f.ollama_pull_hint)}')">Ollama Pull</button>`);
-    return `<tr><td><code>${esc(f.rfilename)}</code><br><span class="muted">${f.size_gib} GiB · ${f.sha256 ? 'SHA-256 OK' : 'no LFS SHA'}</span></td><td>${actions.join(" ")}</td></tr>`;
+    return `<tr><td><code>${esc(f.rfilename)}</code><br><span class="muted">${f.size_gib} GiB</span></td><td>${actions.join(" ")}</td></tr>`;
   }).join("");
-  document.getElementById("hfInspect").innerHTML =
-    `<h3>${esc(info.repo_id)} · <span class="muted">${esc(info.license)}</span></h3>` +
-    (rows ? `<table>${rows}</table>` : `<span class="muted">No .safetensors or .gguf files found.</span>`);
+  document.getElementById("hfInspect").innerHTML = `<h3>${esc(info.repo_id)}</h3>` + (rows ? `<table>${rows}</table>` : "No weight files.");
 }
-
 async function downloadHF(repo, file, category) {
   const store = document.getElementById("storeDir").value.trim();
-  const accept = document.getElementById("hfAcceptLic").checked;
-  if (!store) return alert("Provide external ComfyUI models directory (--store).");
-  if (!accept) return alert("Accept the license checkbox first.");
+  if (!store || !document.getElementById("hfAcceptLic").checked) return alert("Enter external --store and accept license.");
   const res = await apiPost("/api/hf/download", {repo, file, store, category, accept_license: true});
   if (!res.ok) return alert(res.error);
   watchJob(res.job.id, () => loadComfyModels());
 }
-
 async function loadPacks() {
   const res = await apiGet("/api/packs");
-  const cards = Object.entries(res.packs || {}).map(([name, p]) =>
+  document.getElementById("packsList").innerHTML = Object.entries(res.packs || {}).map(([name, p]) =>
     `<div class="card" style="margin:0"><h3>${esc(name)} ${p.experimental ? '<span class="badge b-warn">experimental</span>' : '<span class="badge b-ok">stable</span>'}</h3>
-    <p class="muted">${p.total_gib} GiB · VRAM ≥ ${(p.recommended_vram_mib/1024).toFixed(0)} GiB · ${esc(p.license)}</p>
-    <div class="row" style="gap:6px">
-      <button class="btn sm" onclick="installPack('${esc(name)}')">Install</button>
-      <button class="btn sec sm" onclick="verifyPack('${esc(name)}')">Verify SHA-256</button>
-    </div></div>`
+    <p class="muted">${p.total_gib} GiB · VRAM ≥ ${(p.recommended_vram_mib/1024).toFixed(0)} GiB</p>
+    <div class="row" style="gap:6px"><button class="btn sm" onclick="installPack('${esc(name)}')">Install</button><button class="btn sec sm" onclick="verifyPack('${esc(name)}')">Verify</button></div></div>`
   ).join("");
-  document.getElementById("packsList").innerHTML = cards;
 }
-
 async function installPack(pack) {
   const store = document.getElementById("storeDir").value.trim();
-  const accept = document.getElementById("hfAcceptLic").checked;
-  const exp = document.getElementById("packAcceptExp").checked;
-  if (!store) return alert("Provide external ComfyUI models directory (--store).");
-  const res = await apiPost("/api/packs/install", {pack, store, accept_license: accept, allow_experimental: exp});
+  if (!store) return alert("Enter external --store.");
+  const res = await apiPost("/api/packs/install", {pack, store, accept_license: document.getElementById("hfAcceptLic").checked, allow_experimental: document.getElementById("packAcceptExp").checked});
   if (!res.ok) return alert(res.error);
   watchJob(res.job.id, () => loadComfyModels());
 }
-
 async function verifyPack(pack) {
   const store = document.getElementById("storeDir").value.trim();
-  if (!store) return alert("Provide external ComfyUI models directory (--store).");
+  if (!store) return alert("Enter external --store.");
   const res = await apiPost("/api/packs/verify", {pack, store});
   if (!res.ok) return alert(res.error);
-  alert(res.complete ? `OK! Verified: ${res.verified.join(", ")}` : `Missing: ${res.missing.join(", ")}`);
-}
-
-async function freeVram(unload) {
-  const res = await apiPost("/api/comfyui/free", {unload_models: unload});
-  alert(res.ok ? "ComfyUI VRAM cleared." : res.error);
-  refreshAll();
+  alert(res.complete ? "Verified: " + res.verified.join(", ") : "Missing: " + res.missing.join(", "));
 }
 
 function uploadLocalRef(input, targetId) {
@@ -1300,102 +1573,98 @@ function uploadLocalRef(input, targetId) {
   };
   reader.readAsDataURL(file);
 }
-
 async function promoteImage(filename, subfolder, type, target) {
   const res = await apiPost("/api/comfyui/promote", {filename, subfolder, type});
   if (!res.ok) return alert(res.error);
-  if (target === "img2img") {
-    document.getElementById("imgInit").value = res.name;
-    document.getElementById("imgChain").checked = true;
-  } else {
-    document.getElementById("vidRef").value = res.name;
-    openTab("video");
-  }
+  if (target === "img2img") { document.getElementById("imgInit").value = res.name; document.getElementById("imgChain").checked = true; }
+  else { document.getElementById("vidRef").value = res.name; openTab("video"); }
 }
 
 function copyImageCli() {
   const p = (document.getElementById("imgPrompt").value.split("\\n")[0] || "").replace(/"/g, '\\"');
-  const flags = [
-    `python community.py image`,
-    `--checkpoint "${document.getElementById("imgCkpt").value}"`,
-    `--prompt "${p}"`,
-    `--width ${document.getElementById("imgW").value} --height ${document.getElementById("imgH").value}`,
-    `--steps ${document.getElementById("imgSteps").value} --cfg ${document.getElementById("imgCfg").value}`,
-    `--count ${document.getElementById("imgCount").value} --seed ${document.getElementById("imgSeed").value}`,
-  ];
+  const flags = [`python community.py image --checkpoint "${document.getElementById("imgCkpt").value}" --prompt "${p}"`,
+    `--width ${document.getElementById("imgW").value} --height ${document.getElementById("imgH").value} --count ${document.getElementById("imgCount").value}`];
+  const lora = document.getElementById("imgLora").value;
+  if (lora) flags.push(`--lora "${lora}:${document.getElementById("imgLoraStr").value}"`);
   if (document.getElementById("imgChain").checked) flags.push(`--chain --denoise ${document.getElementById("imgDenoise").value}`);
+  if (document.getElementById("imgAnchorFirst").checked) flags.push("--anchor-first");
+  if (document.getElementById("imgRelay").checked) flags.push("--relay-vram");
   if (document.getElementById("imgTiled").checked) flags.push("--tiled-vae");
-  if (document.getElementById("imgFree").checked) flags.push("--free-vram");
-  if (document.getElementById("imgVideo").checked) flags.push("--make-video");
-  flags.push("--wait");
+  flags.push("--free-vram --wait");
   copyText(flags.join(" "));
 }
-
 function copyVideoCli() {
   const v = videoPayload();
-  const p = (v.prompt || "").replace(/"/g, '\\"');
-  const flags = [
-    `python community.py video --backend ${v.backend}`,
-    `--prompt "${p}"`,
-    `--width ${v.width} --height ${v.height} --frames ${v.frames} --steps ${v.steps} --fps ${v.fps}`,
-    `--clip-device ${v.clip_device}`,
-  ];
+  const flags = [`python community.py video --backend ${v.backend} --prompt "${(v.prompt||"").replace(/"/g,'\\"')}"`,
+    `--width ${v.width} --height ${v.height} --frames ${v.frames} --steps ${v.steps} --fps ${v.fps} --clip-device ${v.clip_device}`];
   if (v.tiled_vae) flags.push("--tiled-vae");
+  if (v.relay_vram) flags.push("--relay-vram");
   if (v.backend !== "sequence") flags.push("--allow-experimental");
-  if (v.reference) flags.push(`--reference "${v.reference}"`);
   flags.push("--measure");
   copyText(flags.join(" "));
 }
 
 async function generateImages() {
+  const lora = document.getElementById("imgLora").value;
   const payload = {
     checkpoint: document.getElementById("imgCkpt").value,
     prompt: document.getElementById("imgPrompt").value,
     negative: document.getElementById("imgNeg").value,
-    width: Number(document.getElementById("imgW").value),
-    height: Number(document.getElementById("imgH").value),
-    steps: Number(document.getElementById("imgSteps").value),
-    cfg: Number(document.getElementById("imgCfg").value),
-    count: Number(document.getElementById("imgCount").value),
-    seed: Number(document.getElementById("imgSeed").value),
-    seed_step: Number(document.getElementById("imgSeedStep").value),
-    denoise: Number(document.getElementById("imgDenoise").value),
-    sampler: document.getElementById("imgSampler").value,
-    scheduler: document.getElementById("imgSched").value,
+    width: Number(document.getElementById("imgW").value), height: Number(document.getElementById("imgH").value),
+    steps: Number(document.getElementById("imgSteps").value), cfg: Number(document.getElementById("imgCfg").value),
+    count: Number(document.getElementById("imgCount").value), seed: Number(document.getElementById("imgSeed").value),
+    seed_step: Number(document.getElementById("imgSeedStep").value), denoise: Number(document.getElementById("imgDenoise").value),
+    sampler: document.getElementById("imgSampler").value, scheduler: document.getElementById("imgSched").value,
     init_image: document.getElementById("imgInit").value.trim() || null,
-    chain: document.getElementById("imgChain").checked,
-    tiled_vae: document.getElementById("imgTiled").checked,
-    free_vram: document.getElementById("imgFree").checked,
-    make_video: document.getElementById("imgVideo").checked,
+    loras: lora ? [{name: lora, strength_model: Number(document.getElementById("imgLoraStr").value), strength_clip: Number(document.getElementById("imgLoraStr").value)}] : [],
+    chain: document.getElementById("imgChain").checked, anchor_first: document.getElementById("imgAnchorFirst").checked,
+    tiled_vae: document.getElementById("imgTiled").checked, free_vram: document.getElementById("imgFree").checked,
+    relay_vram: document.getElementById("imgRelay").checked, make_video: document.getElementById("imgVideo").checked,
     allow_low_memory: document.getElementById("imgLowMem").checked,
   };
   const res = await apiPost("/api/image/generate", payload);
   if (!res.ok) return alert(res.error);
-  document.getElementById("imgStatus").textContent = "Running continuous generation...";
+  document.getElementById("imgProgWrap").style.display = "block";
   watchJob(res.job.id, job => renderImageResult(job));
 }
-
+async function generateFlux() {
+  const lora = document.getElementById("imgLora").value;
+  const res = await apiPost("/api/image/flux", {
+    unet: document.getElementById("fluxUnet").value.trim(),
+    loader: document.getElementById("fluxLoader").value,
+    prompt: document.getElementById("imgPrompt").value.trim(),
+    clip1: document.getElementById("fluxClip1").value.trim(),
+    clip2: document.getElementById("fluxClip2").value.trim(),
+    vae: document.getElementById("fluxVae").value.trim(),
+    width: Number(document.getElementById("fluxW").value), height: Number(document.getElementById("fluxH").value),
+    steps: Number(document.getElementById("fluxSteps").value), guidance: Number(document.getElementById("fluxGuid").value),
+    seed: Number(document.getElementById("imgSeed").value),
+    loras: lora ? [{name: lora, strength_model: Number(document.getElementById("imgLoraStr").value)}] : [],
+    relay_vram: document.getElementById("imgRelay").checked,
+    allow_low_memory: document.getElementById("imgLowMem").checked,
+  });
+  if (!res.ok) return alert(res.error);
+  document.getElementById("imgProgWrap").style.display = "block";
+  watchJob(res.job.id, job => renderImageResult(job));
+}
 function renderImageResult(job) {
+  document.getElementById("imgProgBar").style.width = (job.percent || 0) + "%";
   document.getElementById("imgStatus").innerHTML = job.status === "completed"
     ? `<span class="badge b-ok">Completed</span>`
-    : `<span class="badge b-err">${esc(job.error || job.message)}</span>`;
+    : (job.status === "running" ? `<span class="badge b-info">${esc(job.message)} (${job.percent}%)</span>` : `<span class="badge b-err">${esc(job.error || job.message)}</span>`);
   const items = job.result?.images || job.events || [];
   let html = "";
   for (const it of items) {
     for (const f of (it.files || [])) {
       const src = `/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
-      html += `<div class="thumb"><img src="${src}" loading="lazy"><div class="meta">
-        <span>#${it.index} · seed ${it.seed}</span>
-        <div class="row" style="gap:4px">
-          <button class="btn sec sm" onclick="promoteImage('${esc(f.filename)}','${esc(f.subfolder||"")}','${esc(f.type||"output")}','img2img')">→ Img2Img</button>
-          <button class="btn sec sm" onclick="promoteImage('${esc(f.filename)}','${esc(f.subfolder||"")}','${esc(f.type||"output")}','video')">→ Video</button>
-        </div></div></div>`;
+      html += `<div class="thumb"><img src="${src}" loading="lazy"><div class="meta"><span>#${it.index} · seed ${it.seed}</span>
+        <div class="row" style="gap:4px"><button class="btn sec sm" onclick="promoteImage('${esc(f.filename)}','${esc(f.subfolder||"")}','${esc(f.type||"output")}','img2img')">→ Img2Img</button>
+        <button class="btn sec sm" onclick="promoteImage('${esc(f.filename)}','${esc(f.subfolder||"")}','${esc(f.type||"output")}','video')">→ Video</button></div></div></div>`;
     }
   }
   if (job.result?.video?.files?.length) {
     const vf = job.result.video.files[0];
-    const vsrc = `/api/comfyui/view?filename=${encodeURIComponent(vf.filename)}&subfolder=${encodeURIComponent(vf.subfolder||"")}&type=${encodeURIComponent(vf.type||"output")}`;
-    html += `<div class="thumb" style="grid-column:1/-1"><video src="${vsrc}" controls autoplay loop></video></div>`;
+    html += `<div class="thumb" style="grid-column:1/-1"><video src="/api/comfyui/view?filename=${encodeURIComponent(vf.filename)}&subfolder=${encodeURIComponent(vf.subfolder||"")}&type=${encodeURIComponent(vf.type||"output")}" controls autoplay loop></video></div>`;
   }
   document.getElementById("imgGallery").innerHTML = html;
 }
@@ -1403,126 +1672,196 @@ function renderImageResult(job) {
 function applyVideoDefaults() {
   const b = document.getElementById("vidBackend").value;
   const presets = {
-    wan: {w:640, h:384, f:33, s:20, fps:16, m:"wan2.1_t2v_1.3B_fp16.safetensors", c:"umt5_xxl_fp8_e4m3fn_scaled.safetensors", v:"wan_2.1_vae.safetensors", l:"unet"},
-    ltxv: {w:512, h:320, f:25, s:8, fps:24, m:"ltxv-2b-0.9.8-distilled-fp8.safetensors", c:"t5xxl_fp8_e4m3fn_scaled.safetensors", v:"(bundled)", l:"unet"},
-    sequence: {w:512, h:320, f:12, s:15, fps:8, m:"v1-5-pruned-emaonly-fp16.safetensors", c:"(bundled)", v:"(bundled)", l:"unet"},
-    "minimax-h3": {w:320, h:192, f:22, s:4, fps:24, m:"Minimax-h3-Singularity-ref2va-v2-Pruned-Q3_K_M.gguf", c:"qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", v:"minimax_h3_video_vae_fp16.safetensors", l:"gguf"},
+    wan: {w:640,h:384,f:33,s:20,fps:16,m:"wan2.1_t2v_1.3B_fp16.safetensors",c:"umt5_xxl_fp8_e4m3fn_scaled.safetensors",v:"wan_2.1_vae.safetensors",l:"unet"},
+    ltxv: {w:512,h:320,f:25,s:8,fps:24,m:"ltxv-2b-0.9.8-distilled-fp8.safetensors",c:"t5xxl_fp8_e4m3fn_scaled.safetensors",v:"(bundled)",l:"unet"},
+    sequence: {w:512,h:320,f:12,s:15,fps:8,m:"v1-5-pruned-emaonly-fp16.safetensors",c:"(bundled)",v:"(bundled)",l:"unet"},
+    "minimax-h3": {w:320,h:192,f:22,s:4,fps:24,m:"Minimax-h3-Singularity-ref2va-v2-Pruned-Q3_K_M.gguf",c:"qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",v:"minimax_h3_video_vae_fp16.safetensors",l:"gguf"},
   }[b];
-  document.getElementById("vidW").value = presets.w;
-  document.getElementById("vidH").value = presets.h;
-  document.getElementById("vidFrames").value = presets.f;
-  document.getElementById("vidSteps").value = presets.s;
-  document.getElementById("vidFps").value = presets.fps;
-  document.getElementById("vidModel").value = presets.m;
-  document.getElementById("vidClip").value = presets.c;
-  document.getElementById("vidVae").value = presets.v;
+  document.getElementById("vidW").value = presets.w; document.getElementById("vidH").value = presets.h;
+  document.getElementById("vidFrames").value = presets.f; document.getElementById("vidSteps").value = presets.s;
+  document.getElementById("vidFps").value = presets.fps; document.getElementById("vidModel").value = presets.m;
+  document.getElementById("vidClip").value = presets.c; document.getElementById("vidVae").value = presets.v;
   document.getElementById("vidLoader").value = presets.l;
 }
-
 function videoPayload() {
-  const b = document.getElementById("vidBackend").value;
   const m = document.getElementById("vidModel").value.trim();
   return {
-    backend: b,
-    prompt: document.getElementById("vidPrompt").value,
-    negative: document.getElementById("vidNeg").value,
-    width: Number(document.getElementById("vidW").value),
-    height: Number(document.getElementById("vidH").value),
-    frames: Number(document.getElementById("vidFrames").value),
-    steps: Number(document.getElementById("vidSteps").value),
-    fps: Number(document.getElementById("vidFps").value),
-    unet: m,
-    checkpoint: m,
-    clip: document.getElementById("vidClip").value.trim(),
-    vae: document.getElementById("vidVae").value.trim(),
-    loader: document.getElementById("vidLoader").value,
-    clip_device: document.getElementById("vidClipDev").value,
+    backend: document.getElementById("vidBackend").value, prompt: document.getElementById("vidPrompt").value,
+    negative: document.getElementById("vidNeg").value, width: Number(document.getElementById("vidW").value),
+    height: Number(document.getElementById("vidH").value), frames: Number(document.getElementById("vidFrames").value),
+    steps: Number(document.getElementById("vidSteps").value), fps: Number(document.getElementById("vidFps").value),
+    unet: m, checkpoint: m, clip: document.getElementById("vidClip").value.trim(), vae: document.getElementById("vidVae").value.trim(),
+    loader: document.getElementById("vidLoader").value, clip_device: document.getElementById("vidClipDev").value,
     reference: document.getElementById("vidRef").value.trim() || null,
-    tiled_vae: document.getElementById("vidTiled").checked,
-    allow_experimental: document.getElementById("vidExp").checked,
-    allow_low_memory: document.getElementById("vidLowMem").checked,
+    tiled_vae: document.getElementById("vidTiled").checked, relay_vram: document.getElementById("vidRelay").checked,
+    allow_experimental: document.getElementById("vidExp").checked, allow_low_memory: document.getElementById("vidLowMem").checked,
   };
 }
-
 async function videoPreflight() {
-  document.getElementById("vidPreflight").textContent = "Querying ComfyUI /object_info...";
   const res = await apiPost("/api/video/preflight", videoPayload());
-  if (!res.ok) {
-    document.getElementById("vidPreflight").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`;
-    return;
-  }
+  if (!res.ok) { document.getElementById("vidPreflight").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`; return; }
   const pf = res.preflight;
-  let html = pf.ok
-    ? `<span class="badge b-ok">PREFLIGHT OK — all nodes and weights found!</span>`
-    : `<span class="badge b-err">Missing ComfyUI nodes or weights</span>`;
+  let html = pf.ok ? `<span class="badge b-ok">PREFLIGHT OK</span>` : `<span class="badge b-err">Missing nodes/weights</span>`;
   if (pf.missing_nodes?.length) html += `<p><b>Missing nodes:</b> ${esc(pf.missing_nodes.join(", "))}</p>`;
-  if (pf.missing_models?.length) {
-    html += `<p><b>Missing weights:</b></p><ul>` + pf.missing_models.map(m =>
-      `<li><code>${esc(m.requested)}</code> (${esc(m.class_type)}) — installed: ${m.available_count}</li>`
-    ).join("") + `</ul>`;
-  }
+  if (pf.missing_models?.length) html += `<ul>` + pf.missing_models.map(m => `<li><code>${esc(m.requested)}</code> (${esc(m.class_type)})</li>`).join("") + `</ul>`;
   if (pf.warnings?.length) html += pf.warnings.map(w => `<p class="badge b-warn" style="display:block;white-space:normal">${esc(w)}</p>`).join("");
   document.getElementById("vidPreflight").innerHTML = html;
 }
-
 async function generateVideo() {
   const res = await apiPost("/api/video/generate", videoPayload());
   if (!res.ok) return alert(res.error);
-  document.getElementById("vidStatus").textContent = "Rendering video...";
+  document.getElementById("vidProgWrap").style.display = "block";
   watchJob(res.job.id, job => {
+    document.getElementById("vidProgBar").style.width = (job.percent || 0) + "%";
     document.getElementById("vidStatus").innerHTML = job.status === "completed"
-      ? `<span class="badge b-ok">Video ready in ${job.result?.seconds || 0}s</span>`
-      : `<span class="badge b-err">${esc(job.error || job.message)}</span>`;
+      ? `<span class="badge b-ok">Ready (${job.result?.seconds || 0}s)</span>`
+      : (job.status === "running" ? `<span class="badge b-info">${esc(job.message)}</span>` : `<span class="badge b-err">${esc(job.error || job.message)}</span>`);
     const files = job.result?.files || [];
     if (files.length) {
       const f = files[0];
-      const vsrc = `/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
-      document.getElementById("vidPlayer").innerHTML = `<video src="${vsrc}" controls autoplay loop style="width:100%;border-radius:8px"></video>`;
+      document.getElementById("vidPlayer").innerHTML = `<video src="/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}" controls autoplay loop style="width:100%;border-radius:8px"></video>`;
     }
   });
 }
 
+function loadWfFile(inp) {
+  const f = inp.files?.[0];
+  if (!f) return;
+  f.text().then(t => { document.getElementById("wfJson").value = t; inspectWorkflow(); });
+}
+async function inspectWorkflow() {
+  const res = await apiPost("/api/workflow/inspect", {workflow: document.getElementById("wfJson").value, preflight: true});
+  if (!res.ok) { document.getElementById("wfFields").innerHTML = `<span class="badge b-err">${esc(res.error)}</span>`; return; }
+  const pf = res.preflight;
+  let html = `<p><span class="badge ${pf?.ok ? 'b-ok' : 'b-warn'}">${res.node_count} nodes · Preflight ${pf?.ok ? 'OK' : 'issues'}</span></p>`;
+  for (const field of (res.fields || [])) {
+    html += `<label>${esc(field.label)}</label>`;
+    if (field.type === "textarea") html += `<textarea class="wf-field" data-key="${esc(field.key)}">${esc(field.value)}</textarea>`;
+    else html += `<input class="wf-field" data-key="${esc(field.key)}" value="${esc(field.value)}">`;
+  }
+  document.getElementById("wfFields").innerHTML = html;
+}
+async function runWorkflow() {
+  const overrides = {};
+  document.querySelectorAll(".wf-field").forEach(el => { overrides[el.getAttribute("data-key")] = el.value; });
+  const res = await apiPost("/api/workflow/run", {workflow: document.getElementById("wfJson").value, overrides, relay_vram: true});
+  if (!res.ok) return alert(res.error);
+  openTab("history");
+  watchJob(res.job.id, () => loadHistory());
+}
+async function runStoryboardPipe() {
+  const res = await apiPost("/api/pipeline/storyboard", {
+    idea: document.getElementById("pipeIdea").value,
+    frames: Number(document.getElementById("pipeFrames").value),
+    style: document.getElementById("pipeStyle").value,
+    llm_model: document.getElementById("llmModel").value || null,
+    llm_backend: document.getElementById("llmBackend").value,
+    relay_vram: true,
+  });
+  if (!res.ok) return alert(res.error);
+  document.getElementById("pipeStatus").textContent = "Pipeline running...";
+  watchJob(res.job.id, job => {
+    document.getElementById("pipeStatus").innerHTML = job.status === "completed"
+      ? `<span class="badge b-ok">Storyboard MP4 complete!</span>`
+      : `<span class="badge b-err">${esc(job.error || job.message)}</span>`;
+  });
+}
+async function runDocsQa() {
+  const sources = document.getElementById("ragPaths").value.split("\\n").map(s => s.trim()).filter(Boolean);
+  const question = document.getElementById("ragQuestion").value.trim();
+  const res = await apiPost("/api/tools/docs-qa", {sources, question, model: document.getElementById("llmModel").value || null, backend: document.getElementById("llmBackend").value, relay_vram: true});
+  const pre = document.getElementById("ragAnswer");
+  pre.style.display = "block";
+  pre.textContent = res.ok ? res.qa.answer : ("Error: " + res.error);
+}
+async function runSpeak() {
+  const res = await apiPost("/api/tools/speak", {
+    text: document.getElementById("ttsText").value,
+    engine: document.getElementById("ttsEngine").value,
+    output: document.getElementById("ttsOut").value.trim(),
+    voice_model: document.getElementById("ttsVoice").value.trim() || null,
+  });
+  document.getElementById("ttsMsg").innerHTML = res.ok
+    ? `<span class="badge b-ok">WAV saved (${res.tts.engine}, ${res.tts.bytes} bytes)</span>`
+    : `<span class="badge b-err">${esc(res.error)}</span>`;
+}
 async function mergePdfUi() {
   const output = document.getElementById("pdfOut").value.trim();
   const inputs = document.getElementById("pdfIns").value.split("\\n").map(s => s.trim()).filter(Boolean);
   const res = await apiPost("/api/tools/pdf-merge", {output, inputs});
-  document.getElementById("pdfMsg").innerHTML = res.ok
-    ? `<span class="badge b-ok">Saved: ${esc(res.output)}</span>`
-    : `<span class="badge b-err">${esc(res.error)}</span>`;
+  document.getElementById("pdfMsg").innerHTML = res.ok ? `<span class="badge b-ok">Saved: ${esc(res.output)}</span>` : `<span class="badge b-err">${esc(res.error)}</span>`;
+}
+
+async function loadHistory() {
+  const q = document.getElementById("histQuery").value.trim();
+  const kind = document.getElementById("histKind").value;
+  const res = await apiGet(`/api/history?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&limit=40`);
+  const entries = res.entries || [];
+  histCache = {};
+  if (!entries.length) { document.getElementById("histList").innerHTML = `<span class="muted">No saved generations yet.</span>`; return; }
+  const rows = entries.map(e => {
+    histCache[e.id] = e;
+    return `<tr><td>#${e.id}</td><td><span class="badge b-info">${esc(e.kind)}</span></td><td>${esc(e.prompt.slice(0, 70))}</td><td>${esc(e.model)} · seed ${e.seed ?? "-"}</td><td>
+      <button class="btn sec sm" onclick="cloneHist(${e.id})">Clonar</button>
+      <button class="btn sec sm" onclick="addCompare(${e.id})">Comparar</button>
+      <button class="btn danger sm" onclick="delHist(${e.id})">×</button></td></tr>`;
+  }).join("");
+  document.getElementById("histList").innerHTML = `<table><tr><th>ID</th><th>Tipo</th><th>Prompt</th><th>Modelo</th><th>Ações</th></tr>${rows}</table>`;
+}
+function cloneHist(id) {
+  const e = histCache[id];
+  if (!e) return;
+  if (e.kind === "video") {
+    document.getElementById("vidPrompt").value = e.prompt;
+    if (e.width) document.getElementById("vidW").value = e.width;
+    if (e.height) document.getElementById("vidH").value = e.height;
+    openTab("video");
+  } else {
+    document.getElementById("imgPrompt").value = e.prompt;
+    document.getElementById("imgNeg").value = e.negative || "";
+    if (e.seed != null) document.getElementById("imgSeed").value = e.seed;
+    if (e.width) document.getElementById("imgW").value = e.width;
+    if (e.height) document.getElementById("imgH").value = e.height;
+    openTab("images");
+  }
+}
+function addCompare(id) {
+  const e = histCache[id];
+  if (!e) return;
+  compareSlots = [e, ...compareSlots.filter(x => x.id !== id)].slice(0, 2);
+  const box = document.getElementById("compareBox");
+  box.style.display = "grid";
+  box.innerHTML = compareSlots.map(item => {
+    const f = (item.files || [])[0];
+    const media = f ? `<img src="/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}" style="width:100%;border-radius:8px">` : "";
+    return `<div class="card" style="margin:0"><h3>#${item.id} · ${esc(item.model)} · seed ${item.seed ?? "-"}</h3>${media}<p class="muted">${esc(item.prompt)}</p></div>`;
+  }).join("");
+}
+async function delHist(id) {
+  await apiPost("/api/history/delete", {id});
+  loadHistory();
 }
 
 async function refreshJobs() {
   const res = await apiGet("/api/jobs");
   const list = res.jobs || [];
-  if (!list.length) {
-    document.getElementById("jobsList").innerHTML = `<span class="muted">No background jobs yet.</span>`;
-    return;
-  }
-  document.getElementById("jobsList").innerHTML = list.map(j => {
+  document.getElementById("jobsList").innerHTML = list.length ? list.map(j => {
     const cls = j.status === "completed" ? "b-ok" : (j.status === "failed" ? "b-err" : "b-info");
-    return `<div class="card" style="margin-bottom:10px">
-      <div class="row" style="justify-content:space-between"><b>${esc(j.title)}</b><span class="badge ${cls}">${esc(j.status)} · ${j.percent}%</span></div>
-      <div class="prog-wrap"><div class="prog-bar" style="width:${j.percent}%"></div></div>
-      <div class="muted">${esc(j.message)}</div>
-    </div>`;
-  }).join("");
+    return `<div class="card" style="margin-bottom:10px"><div class="row" style="justify-content:space-between"><b>${esc(j.title)}</b><span class="badge ${cls}">${esc(j.status)} · ${j.percent}%</span></div>
+      <div class="prog-wrap"><div class="prog-bar" style="width:${j.percent}%"></div></div><div class="muted">${esc(j.message)}</div></div>`;
+  }).join("") : `<span class="muted">No background jobs yet.</span>`;
 }
-
-function watchJob(jobId, onDone) {
+function watchJob(jobId, onUpdate) {
   refreshJobs();
   const check = async () => {
     const res = await apiGet("/api/jobs/" + jobId);
     refreshJobs();
     if (!res.ok) return;
     const job = res.job;
-    if (job.kind === "image" && job.events?.length) renderImageResult(job);
-    if (job.status === "running") {
-      setTimeout(check, 1200);
-    } else if (onDone) {
-      onDone(job);
-    }
+    if (onUpdate) onUpdate(job);
+    if (job.status === "running") setTimeout(check, 900);
   };
-  setTimeout(check, 800);
+  setTimeout(check, 600);
 }
 
 applyI18n();

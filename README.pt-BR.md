@@ -30,19 +30,24 @@ Execute **python community.py doctor** ou **python community.py hardware** para 
   - **Ollama API:** `python community.py models ollama-catalog` e `python community.py models ollama-pull qwen3:4b` (também suporta `hf.co/owner/repo:Q4_K_M`).
   - **Hugging Face Hub API v2:** `python community.py models search-hf "wan 2.1" --kind video`, `inspect-hf` e `download-hf` com revisão fixada, retomada automática e verificação SHA-256.
 - **Programação:** Instale OpenCode e Ollama. Baixe o modelo com `python community.py models ollama-pull qwen3:1.7b` e execute `python community.py code ./meu-projeto --model qwen3:1.7b`.
-- **Imagens & Imagens Contínuas:**
-  - Única: `python community.py image --checkpoint v1-5-pruned-emaonly-fp16.safetensors --prompt "Uma montanha ao amanhecer" --size 512 --wait`
-  - Contínua encadeada (Img2Img frame → frame, sem travar fila nem VRAM): `python community.py image --checkpoint v1-5-pruned-emaonly-fp16.safetensors --prompt "Barco de papel navegando" --count 4 --chain --denoise 0.55 --free-vram --tiled-vae --wait`
-- **Vídeo Local (Multi-Backend + Preflight):**
+- **Chat Local, Melhorador de Prompts & Revezamento de VRAM:** `python community.py chat "Explique..." --relay-vram` e `python community.py enhance-prompt "barco de papel na chuva" --mode image` (suporta Ollama em `IA_OLLAMA_URL` e servidores OpenAI-compatible como `llama-server` / LM Studio em `IA_OPENAI_URL`).
+- **Imagens, Contínuo, LoRAs, Âncora & Flux:**
+  - Contínua encadeada com âncora de identidade e LoRA: `python community.py image --checkpoint auto --auto-gpu --prompt "Barco de papel navegando" --lora estilo.safetensors:0.8 --count 6 --chain --anchor-first --relay-vram --wait`
+  - Flux / SD3.5 GGUF ou FP8: `python community.py flux-image --unet flux1-dev-Q4_K_S.gguf --loader gguf --prompt "Paper boat at twilight" --relay-vram --wait`
+  - Importar qualquer workflow API JSON do ComfyUI: `python community.py workflow fluxo_api.json --inspect` ou `--set 2.text="novo prompt" --wait`.
+- **Vídeo Local (Multi-Backend + Preflight + Progresso WebSocket):**
   - Universal (qualquer GPU 4 GB+ / CPU): `python community.py video --backend sequence --prompt "Barco de papel na chuva" --frames 12`
-  - Leve nativo ComfyUI (6–12 GB): `python community.py video --backend wan --prompt "..." --preflight-only` (ou `--backend ltxv`), depois execute com `--allow-experimental --clip-device cpu --tiled-vae --measure`.
-  - MiniMax H3 AV (corrigido com `ref_images.ref_image_0` e `MiniMaxH3SigmaShift`, 12+ GB): `python community.py video --backend minimax-h3 --allow-experimental --prompt "..." --measure` (ou `video-smoke`).
-- **Transcrição:** `python community.py transcribe audio.wav --model small --device auto --language pt` (gera TXT, SRT e JSON com fallback automático para CPU).
-- **Voz:** Narração experimental pausada por avisos de segurança em dependências; conversão em tempo real aponta para serviço separado não validado.
-- **Automação:** `python community.py automation meu-fluxo dados.json` chama um webhook local do n8n.
-- **PDFs:** `python community.py pdf-merge combinado.pdf parte-a.pdf parte-b.pdf`.
+  - Leve nativo ComfyUI (6–12 GB): `python community.py video --backend wan --auto-gpu --allow-experimental --relay-vram --prompt "..." --measure` (ou `--backend ltxv`).
+  - MiniMax H3 AV (corrigido com `ref_images.ref_image_0` e `MiniMaxH3SigmaShift`, 12+ GB): `python community.py video --backend minimax-h3 --allow-experimental --prompt "..." --measure`.
+- **Pipelines, Docs Q&A Offline (RAG) & Histórico SQLite:**
+  - Storyboard → MP4 em 1 comando: `python community.py pipeline storyboard-to-video "Barco de papel na chuva" --frames 4`
+  - Perguntas sobre seus PDFs/MDs/TXTs offline: `python community.py docs-qa "Quais são os requisitos?" ./documentos`
+  - Histórico local: `python community.py history list` (banco SQLite fora do repositório via `IA_HISTORY_DB`).
+- **Narração Leve (sem CVEs):** `python community.py speak "Olá!" --output narracao.wav --engine auto` (suporta Piper ONNX CLI, `espeak-ng` ou Windows SAPI + `--mux-video`). A narração legada do Chatterbox (`narrate`) segue pausada conforme [SECURITY.md](SECURITY.md).
+- **Transcrição:** `python community.py transcribe audio.wav --model small --device auto --language pt` (ou `python community.py pipeline audio-to-summary audio.wav` para resumo + capítulos via Ollama).
+- **Automação & PDFs:** `python community.py automation meu-fluxo dados.json` e `python community.py pdf-merge combinado.pdf parte-a.pdf parte-b.pdf`.
 
-Configure portas loopback com `IA_OLLAMA_URL`, `IA_COMFYUI_URL`, `IA_N8N_URL`, `IA_PDF_URL` e `IA_VOICE_URL`. Defina `HF_TOKEN` no ambiente apenas se precisar baixar repositórios restritos do Hugging Face.
+Configure portas loopback com `IA_OLLAMA_URL`, `IA_OPENAI_URL`, `IA_COMFYUI_URL`, `IA_N8N_URL`, `IA_PDF_URL` e `IA_VOICE_URL`. Defina `HF_TOKEN` no ambiente apenas se precisar baixar repositórios restritos do Hugging Face.
 
 ## Modelos e hardware
 
@@ -57,4 +62,4 @@ Para o manual completo passo a passo (instalação, otimização de placas NVIDI
 - `python -B audit_release.py` e `python -B tools/ci_audit.py` auditam a árvore de publicação.
 - `python -B tests/chat-benchmark-qwen35/run_chat_benchmark.py --validate-only` valida os 16 casos de chat.
 
-[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte os [termos de terceiros](THIRD-PARTY.md) e as [notas da v0.2.0](docs/RELEASE-v0.2.0.md).
+[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte os [termos de terceiros](THIRD-PARTY.md) e as [notas da v0.3.0](docs/RELEASE-v0.3.0.md).

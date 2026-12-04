@@ -1,4 +1,4 @@
-# Integrações / Integrations — v0.2.0
+# Integrações / Integrations — v0.3.0
 
 Estável significa que o fluxo indicado passou em execução real na máquina testada. Não implica suporte geral a todos os modelos, plataformas ou ações. / Stable applies only to the validated configuration and operation.
 
@@ -13,14 +13,14 @@ Estável significa que o fluxo indicado passou em execução real na máquina te
 
 ## Experimental / Experimental
 
-- **Web Studio Local (`web_ui.py`):** interface web loopback `127.0.0.1` com token CSRF, painel multi-GPU, busca/download via API, geração contínua e preflight de vídeo. Validado em self-check headless e testes unitários; validação visual interativa em múltiplos navegadores/SOs segue pendente.
-- **GUI Tk (`demo_gui.py`):** auxiliar desktop atualizado com detecção de GPU e atalho para o Web Studio. Validado em `--validate-ui`.
-- **API de Modelos (`model_registry.py` — Hugging Face Hub REST v2 & Ollama Local API):** metadados reais do Hugging Face verificados via API; fluxo de download/pull coberto por testes unitários offline com mocks.
-- **Imagens Contínuas e Img2Img Encadeado (`--count`, `--chain`, `--free-vram`, `--tiled-vae`):** lógica de fila, limpeza de VRAM, upload/view e grafos verificada contra o schema do ComfyUI e testes unitários offline; execução contínua ao vivo em GPU pendente de medição formal.
-- **Vídeo Multi-Backend (`wan`, `ltxv`, `sequence`, `minimax-h3`):**
-  - `wan21-t2v-1.3b` e `ltxv-2b-distilled-fp8`: nós nativos do ComfyUI verificados no código-fonte upstream e hashes verificados via Hugging Face API; render ao vivo em GPU pendente.
-  - `minimax-h3`: corrigidos `ref_images.ref_image_0` (Autogrow), `MiniMaxH3SigmaShift` e grade `17k+5`; render real aprovado ainda pendente (lembrete: `ComfyUI-GGUF` padrão não lista `minimax` em `IMG_ARCH_LIST`).
-- **Chatterbox:** código e lock preservados para auditoria. Launcher desabilitado por avisos de segurança nas dependências.
+- **Web Studio Local v0.3.0 (`web_ui.py`):** interface web loopback `127.0.0.1` bilíngue (7 abas) com token CSRF, painel multi-GPU, chat local, melhorador de prompts, busca/download via API, LoRA/Flux, geração contínua, importador de workflows, pipelines, RAG offline, TTS leve e histórico SQLite. Validado em self-check headless e testes unitários.
+- **Modo Revezamento de VRAM & LLM Multi-Backend (`llm_client.py`):** revezamento Ollama ↔ ComfyUI e suporte a servidores loopback compatíveis com OpenAI (`IA_OPENAI_URL`). Coberto por testes unitários offline.
+- **WebSocket ComfyUI (`comfy_ws.py`), LoRAs, Âncora de Identidade, Flux/SD3.5 e Importador de Workflows (`workflows.py`):** schemas validados no código-fonte upstream do ComfyUI e testados offline (incluindo handshake RFC 6455 loopback real).
+- **Histórico SQLite, RAG Offline BM25 (`history_store.py`), Pipelines (`pipelines.py`) e Narração Leve (`tts_local.py` — Piper ONNX / espeak / SAPI):** cobertos por testes unitários offline; validação ao vivo em múltiplas GPUs segue pendente.
+- **GUI Tk (`demo_gui.py`):** auxiliar desktop atualizado com atalhos da v0.3.0. Validado em `--validate-ui`.
+- **API de Modelos (`model_registry.py` — Hugging Face Hub REST v2 & Ollama Local API):** metadados reais do Hugging Face verificados via API; downloads retomáveis cobertos por testes unitários offline.
+- **Vídeo Multi-Backend (`wan`, `ltxv`, `sequence`, `minimax-h3`):** nós nativos do ComfyUI verificados no código-fonte upstream e hashes verificados via Hugging Face API; render ao vivo em GPU pendente.
+- **Chatterbox legado (`narrate`):** código e lock preservados para auditoria. Launcher permanece pausado por avisos de segurança nas dependências (use `speak` para Piper ONNX / TTS nativo).
 
 ## Ainda não validado em hardware real / Unverified on live hardware
 

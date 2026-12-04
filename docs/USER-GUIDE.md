@@ -148,7 +148,43 @@ python community.py video --backend minimax-h3 --allow-experimental --prompt "A 
 
 ---
 
-## 6. Troubleshooting
+## 6. Advanced Features (v0.3.0)
+
+### 6.1 VRAM Relay Mode (Ollama ↔ ComfyUI)
+Pass `--relay-vram` (or keep it checked in Web Studio) on 4–8 GB GPUs: Ollama models are automatically unloaded (`keep_alive: 0`) before ComfyUI renders, and ComfyUI VRAM is freed (`/free`) before local LLM chat or prompt enhancement.
+
+### 6.2 Local Chat, Prompt Enhancer & OpenAI-Compatible Loopback Backends
+```text
+python community.py chat "Explain GGUF quantization in 3 bullets" --relay-vram
+python community.py enhance-prompt "red paper boat in rain" --mode image --style cinematic
+```
+Point `IA_OPENAI_URL` (default `http://127.0.0.1:8081`) at `llama-server`, LM Studio, or vLLM and pass `--backend openai`.
+
+### 6.3 LoRAs, Identity Anchor Continuity & Flux / SD3.5 GGUF
+```text
+python community.py image --checkpoint auto --auto-gpu --prompt "Paper boat sailing" --lora style.safetensors:0.8 --count 6 --chain --anchor-first --anchor-interval 3 --relay-vram --wait
+python community.py flux-image --unet flux1-dev-Q4_K_S.gguf --loader gguf --prompt "Paper boat at twilight" --clip-device cpu --tiled-vae --relay-vram --wait
+```
+
+### 6.4 Import Any ComfyUI API Workflow JSON
+Export with ComfyUI Dev Mode **Export (API)**, then inspect, preflight, override, and execute:
+```text
+python community.py workflow flow_api.json --inspect
+python community.py workflow flow_api.json --set 2.text="New prompt" --set 5.seed=123 --relay-vram --wait
+```
+
+### 6.5 Composable Pipelines, Offline Docs Q&A (RAG), Lightweight TTS & SQLite History
+```text
+python community.py pipeline storyboard-to-video "A paper boat sailing through a rainy city" --frames 4
+python community.py pipeline audio-to-summary lecture.wav --language en
+python community.py docs-qa "Which ComfyUI flags fit a 6 GB GPU?" ./docs
+python community.py speak "Hello from local narration." --output voice.wav --engine auto
+python community.py history list
+```
+
+---
+
+## 7. Troubleshooting
 
 - **"VRAM below the preflight target" on image #2:** ComfyUI caches weights in VRAM after image #1. Pass `--free-vram` and `--tiled-vae` (default in continuous mode and Web Studio) or start ComfyUI with `--lowvram`.
 - **"ComfyUI is busy":** Pass `--wait-queue` or use `--count N` so frames queue cleanly one by one.

@@ -200,7 +200,65 @@ python community.py video --backend minimax-h3 --allow-experimental --prompt "A 
 
 ---
 
-## 6. Outros Módulos
+## 6. Recursos Avançados (v0.3.0)
+
+### 6.1 Modo Revezamento de VRAM (Ollama ↔ ComfyUI)
+Em placas de 4–8 GB, rodar um LLM e o ComfyUI ao mesmo tempo estoura a VRAM. Passe `--relay-vram` (ou deixe marcado no Web Studio):
+- Antes de gerar imagem/vídeo no ComfyUI, o sistema consulta `/api/ps` do Ollama e descarrega todos os modelos residentes (`keep_alive: 0`).
+- Antes de rodar Chat, Melhorar Prompt ou Docs Q&A, libera modelos do ComfyUI via `POST /free`.
+
+### 6.2 Chat Local, Melhorador de Prompts e Servidor OpenAI-Compatible (`llama-server` / LM Studio)
+```text
+python community.py chat "Explique quantização GGUF em 3 pontos" --relay-vram
+python community.py enhance-prompt "barco de papel vermelho na chuva" --mode image --style cinematic
+```
+Para usar `llama.cpp` (`llama-server`), LM Studio ou vLLM em loopback (ótimo para Vulkan em AMD/Intel), defina `IA_OPENAI_URL=http://127.0.0.1:8081` e use `--backend openai`.
+
+### 6.3 LoRAs, Âncora de Identidade e Flux / SD3.5 GGUF
+- **LoRAs + Âncora de Identidade em séries contínuas** (re-ancora no frame 1 a cada N frames para evitar deriva visual):
+  ```text
+  python community.py image --checkpoint auto --auto-gpu --prompt "Barco de papel navegando" --lora estilo.safetensors:0.8 --count 6 --chain --anchor-first --anchor-interval 3 --relay-vram --wait
+  ```
+- **Flux / SD3.5 GGUF ou FP8:**
+  ```text
+  python community.py flux-image --unet flux1-dev-Q4_K_S.gguf --loader gguf --prompt "A red paper boat at twilight" --clip-device cpu --tiled-vae --relay-vram --wait
+  ```
+
+### 6.4 Importar Qualquer Workflow do ComfyUI (API JSON)
+No ComfyUI, ative *Dev Mode* e salve com **Export (API)**. Depois:
+```text
+python community.py workflow meu_fluxo_api.json --inspect
+python community.py workflow meu_fluxo_api.json --set 2.text="Novo prompt" --set 5.seed=123 --preflight-only
+python community.py workflow meu_fluxo_api.json --set 2.text="Novo prompt" --relay-vram --wait
+```
+
+### 6.5 Pipelines Compostos, Docs Q&A Offline (RAG), Narração Leve (TTS) e Histórico SQLite
+- **Storyboard → MP4 em 1 comando:**
+  ```text
+  python community.py pipeline storyboard-to-video "Um barco de papel atravessando uma cidade chuvosa" --frames 4
+  ```
+- **Áudio → Transcrição + Resumo e Capítulos:**
+  ```text
+  python community.py pipeline audio-to-summary aula.wav --language pt
+  ```
+- **Perguntas em Documentos Locais (`.txt`, `.md`, `.pdf`, 100% offline com BM25):**
+  ```text
+  python community.py docs-qa "Quais flags usar em GPU de 6 GB?" ./docs
+  ```
+- **Narração Leve (Piper ONNX CLI, `espeak-ng` ou Windows SAPI — sem CVEs de PyTorch/Gradio):**
+  ```text
+  python community.py speak "Olá, narração gerada localmente." --output narracao.wav --engine auto
+  python community.py speak "Narração com vídeo" --output voz.wav --mux-video clipe.mp4 --mux-output final.mp4
+  ```
+- **Histórico Persistente (SQLite fora do repositório, configurável com `IA_HISTORY_DB`):**
+  ```text
+  python community.py history list
+  python community.py history stats
+  ```
+
+---
+
+## 7. Outros Módulos
 
 - **Programação local (OpenCode + Ollama):**
   ```text
