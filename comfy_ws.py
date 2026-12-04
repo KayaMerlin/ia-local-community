@@ -15,13 +15,17 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+def _ensure_bytes(sock: socket.socket, buf: bytearray, needed: int) -> None:
+    while len(buf) < needed:
+        chunk = sock.recv(needed - len(buf))
         if not chunk:
             raise EOFError("WebSocket connection closed prematurely.")
         buf.extend(chunk)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    _ensure_bytes(sock, buf, n)
     return bytes(buf)
 
 
@@ -44,20 +48,36 @@ def encode_client_frame(opcode: int, payload: bytes = b"") -> bytes:
     return bytes(header) + masked
 
 
-def read_server_frame(sock: socket.socket, max_payload: int = 8 * 1024 * 1024) -> tuple[int, bytes]:
+def read_server_frame(
+    sock: socket.socket,
+    max_payload: int = 8 * 1024 * 1024,
+    buf: bytearray | None = None,
+) -> tuple[int, bytes]:
     """Read one RFC 6455 frame (server-to-client, unmasked or masked) from a socket."""
-    first, second = _recv_exact(sock, 2)
+    active = buf if buf is not None else bytearray()
+    _ensure_bytes(sock, active, 2)
+    first, second = active[0], active[1]
     opcode = first & 0x0F
     masked = bool(second & 0x80)
     length = second & 0x7F
+    offset = 2
     if length == 126:
-        length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        _ensure_bytes(sock, active, offset + 2)
+        length = struct.unpack("!H", active[offset : offset + 2])[0]
+        offset += 2
     elif length == 127:
-        length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        _ensure_bytes(sock, active, offset + 8)
+        length = struct.unpack("!Q", active[offset : offset + 8])[0]
+        offset += 8
     if length > max_payload:
         raise ValueError("WebSocket frame exceeds safety limit.")
-    mask = _recv_exact(sock, 4) if masked else b""
-    payload = _recv_exact(sock, length) if length else b""
+    mask_len = 4 if masked else 0
+    _ensure_bytes(sock, active, offset + mask_len + length)
+    mask = bytes(active[offset : offset + mask_len]) if masked else b""
+    offset += mask_len
+    payload = bytes(active[offset : offset + length]) if length else b""
+    offset += length
+    del active[:offset]
     if masked:
         payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
     return opcode, payload
@@ -79,6 +99,7 @@ class LoopbackComfyWS:
         self.client_id = client_id
         self.timeout = timeout
         self.sock: socket.socket | None = None
+        self._buf = bytearray()
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -103,7 +124,8 @@ class LoopbackComfyWS:
             if len(header_buf) > 16384:
                 sock.close()
                 raise ValueError("WebSocket handshake header too large.")
-        raw_headers = bytes(header_buf).split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        raw_head, _sep, leftover = bytes(header_buf).partition(b"\r\n\r\n")
+        raw_headers = raw_head.decode("iso-8859-1", errors="replace")
         lines = raw_headers.splitlines()
         if not lines or " 101 " not in lines[0]:
             sock.close()
@@ -118,6 +140,7 @@ class LoopbackComfyWS:
         if accept != expected_accept(key):
             sock.close()
             raise ValueError("Invalid WebSocket Sec-WebSocket-Accept header.")
+        self._buf = bytearray(leftover)
         self.sock = sock
 
     def recv_json(self, timeout: float = 2.0) -> dict[str, Any] | None:
@@ -125,7 +148,7 @@ class LoopbackComfyWS:
             raise RuntimeError("WebSocket is not connected.")
         self.sock.settimeout(timeout)
         try:
-            opcode, payload = read_server_frame(self.sock)
+            opcode, payload = read_server_frame(self.sock, buf=self._buf)
         except socket.timeout:
             return None
         if opcode == 0x8:  # close
@@ -153,6 +176,7 @@ class LoopbackComfyWS:
             except OSError:
                 pass
             self.sock = None
+            self._buf.clear()
 
     def __enter__(self) -> LoopbackComfyWS:
         self.connect()

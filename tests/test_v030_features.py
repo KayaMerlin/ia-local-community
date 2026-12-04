@@ -145,23 +145,32 @@ class ComfyWebSocketTests(unittest.TestCase):
         def server_thread():
             conn, _ = srv.accept()
             try:
-                req = conn.recv(4096).decode("iso-8859-1")
+                raw_req = bytearray()
+                while b"\r\n\r\n" not in raw_req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw_req.extend(chunk)
+                req = raw_req.decode("iso-8859-1")
                 key = next(line.split(":", 1)[1].strip() for line in req.splitlines() if line.lower().startswith("sec-websocket-key:"))
                 resp = (
                     "HTTP/1.1 101 Switching Protocols\r\n"
                     "Upgrade: websocket\r\n"
                     "Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Accept: {comfy_ws.expected_accept(key)}\r\n\r\n"
-                )
-                conn.sendall(resp.encode("ascii"))
+                ).encode("ascii")
                 events = [
                     {"type": "executing", "data": {"node": "5", "prompt_id": "pid-1"}},
                     {"type": "progress", "data": {"node": "5", "value": 10, "max": 20, "prompt_id": "pid-1"}},
                     {"type": "progress", "data": {"node": "5", "value": 20, "max": 20, "prompt_id": "pid-1"}},
                     {"type": "executing", "data": {"node": None, "prompt_id": "pid-1"}},
                 ]
-                for evt in events:
-                    conn.sendall(make_server_frame(json.dumps(evt)))
+                # Coalesce handshake headers and initial frames in one send to verify zero-loss buffering.
+                conn.sendall(resp + b"".join(make_server_frame(json.dumps(evt)) for evt in events))
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
             finally:
                 conn.close()
                 srv.close()
@@ -174,6 +183,57 @@ class ComfyWebSocketTests(unittest.TestCase):
         self.assertTrue(res["finished"])
         self.assertEqual(res["last_step"], 20)
         self.assertTrue(any(e.get("event") == "progress" and e.get("percent") == 50.0 for e in seen))
+
+    def test_ws_handles_chunked_frames_and_trailing_handshake_bytes(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def make_frame(text: str) -> bytes:
+            data = text.encode("utf-8")
+            hdr = bytes([0x81, len(data)]) if len(data) < 126 else bytes([0x81, 126]) + len(data).to_bytes(2, "big")
+            return hdr + data
+
+        def server_thread():
+            conn, _ = srv.accept()
+            try:
+                raw_req = bytearray()
+                while b"\r\n\r\n" not in raw_req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw_req.extend(chunk)
+                req = raw_req.decode("iso-8859-1")
+                key = next(line.split(":", 1)[1].strip() for line in req.splitlines() if line.lower().startswith("sec-websocket-key:"))
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {comfy_ws.expected_accept(key)}\r\n\r\n"
+                ).encode("ascii")
+                f1 = make_frame(json.dumps({"type": "progress", "data": {"node": "3", "value": 1, "max": 2, "prompt_id": "p2"}}))
+                f2 = make_frame(json.dumps({"type": "executing", "data": {"node": None, "prompt_id": "p2"}}))
+                # Send handshake + first half of frame 1 together, then remaining bytes after a tiny delay.
+                conn.sendall(resp + f1[:7])
+                time.sleep(0.02)
+                conn.sendall(f1[7:] + f2)
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=server_thread, daemon=True)
+        t.start()
+        seen = []
+        res = comfy_ws.watch_prompt_ws(f"http://127.0.0.1:{port}", "cid-2", "p2", progress_cb=seen.append, timeout=5.0)
+        t.join(timeout=2)
+        self.assertTrue(res["finished"])
+        self.assertEqual(res["last_step"], 1)
+        self.assertEqual(res["total_steps"], 2)
 
 
 class WorkflowAndLoraFluxTests(unittest.TestCase):
@@ -334,14 +394,14 @@ class TTSAndPipelineTests(unittest.TestCase):
 
                 with patch.object(pipelines, "run_storyboard_to_video", return_value={"pipeline": "storyboard-to-video", "prompts": ["a", "b"]}):
                     st, rep = post("/api/pipeline/storyboard", {"idea": "boat in rain", "frames": 2})
-                self.assertEqual(st, 202)
-                jid = rep["job"]["id"]
-                for _ in range(50):
-                    with urlopen(base + f"/api/jobs/{jid}", timeout=5) as r:
-                        jdata = json.loads(r.read().decode("utf-8"))
-                    if jdata["job"]["status"] != "running":
-                        break
-                    time.sleep(0.02)
+                    self.assertEqual(st, 202)
+                    jid = rep["job"]["id"]
+                    for _ in range(100):
+                        with urlopen(base + f"/api/jobs/{jid}", timeout=5) as r:
+                            jdata = json.loads(r.read().decode("utf-8"))
+                        if jdata["job"]["status"] != "running":
+                            break
+                        time.sleep(0.02)
                 self.assertEqual(jdata["job"]["status"], "completed")
             finally:
                 server.shutdown()
