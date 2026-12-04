@@ -30,19 +30,24 @@ URL_KEYS = {
 PATH_KEYS = {"models_dir", "history_db"}
 BOOL_KEYS = {"relay_vram"}
 INT_KEYS = {"gpu_index", "web_port"}
+FLOAT_KEYS = {"cloud_budget_warn_usd"}
 ENUM_KEYS: dict[str, set[str]] = {
     "language": {"pt-BR", "en"},
     "default_llm_backend": {"auto", "ollama", "openai"},
     "default_quality": {"fast-draft", "balanced", "high-detail"},
+    "routing_mode": {"local-only", "local-first", "cloud"},
+    "default_cloud_provider": {"", "openai", "openrouter", "groq", "deepseek", "gemini", "anthropic", "huggingface"},
 }
 STRING_KEYS = {
     "default_llm_model",
+    "default_cloud_model",
+    "default_embed_model",
     "default_checkpoint",
     "default_preset",
     "default_tts_engine",
 }
 
-ALLOWED_KEYS = URL_KEYS | PATH_KEYS | BOOL_KEYS | INT_KEYS | set(ENUM_KEYS) | STRING_KEYS
+ALLOWED_KEYS = URL_KEYS | PATH_KEYS | BOOL_KEYS | INT_KEYS | FLOAT_KEYS | set(ENUM_KEYS) | STRING_KEYS
 
 DEFAULTS: dict[str, Any] = {
     "language": "pt-BR",
@@ -54,8 +59,13 @@ DEFAULTS: dict[str, Any] = {
     "stirling_pdf_url": "http://127.0.0.1:8080",
     "models_dir": "",
     "history_db": "",
+    "routing_mode": "local-only",
     "default_llm_backend": "auto",
     "default_llm_model": "",
+    "default_cloud_provider": "",
+    "default_cloud_model": "",
+    "default_embed_model": "nomic-embed-text",
+    "cloud_budget_warn_usd": 1.0,
     "default_checkpoint": "",
     "default_preset": "",
     "default_quality": "balanced",
@@ -144,6 +154,14 @@ def validate_setting(key: str, value: Any) -> Any:
         if clean_key == "web_port" and not (1024 <= num <= 65535):
             raise ValueError("web_port must be between 1024 and 65535.")
         return num
+    if clean_key in FLOAT_KEYS:
+        try:
+            fnum = float(str(value).strip())
+        except ValueError as exc:
+            raise ValueError(f"{clean_key} must be a number.") from exc
+        if not (0.0 <= fnum <= 10000.0):
+            raise ValueError(f"{clean_key} must be between 0.0 and 10000.0.")
+        return round(fnum, 4)
     if clean_key in ENUM_KEYS:
         text = str(value or "").strip()
         if text not in ENUM_KEYS[clean_key]:

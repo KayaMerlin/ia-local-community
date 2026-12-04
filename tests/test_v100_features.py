@@ -307,9 +307,9 @@ class HistoryV100AndPipelinesTests(unittest.TestCase):
 
 class DoctorCliPackagingAndWebV100Tests(unittest.TestCase):
     def test_version_100_doctor_json_presets_config_and_setup_py(self):
-        self.assertEqual(community.VERSION, "1.0.0")
+        self.assertTrue(community.VERSION.startswith("1."))
         setup_text = (community.ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn('version="1.0.0"', setup_text)
+        self.assertIn(f'version="{community.VERSION}"', setup_text)
         self.assertIn("ia-local=community:main", setup_text)
 
         fake_prof = hardware.build_profile(gpus=[], ram_mib=(16384, 10000))
@@ -325,7 +325,7 @@ class DoctorCliPackagingAndWebV100Tests(unittest.TestCase):
                 rc = community.main(["doctor", "--json"])
             self.assertEqual(rc, 0)
             rep = json.loads(buf.getvalue())
-            self.assertEqual(rep["version"], "1.0.0")
+            self.assertEqual(rep["version"], community.VERSION)
             self.assertIn("readiness_score", rep)
             self.assertIn("disk", rep)
 
@@ -436,7 +436,7 @@ class DoctorCliPackagingAndWebV100Tests(unittest.TestCase):
                     ):
                         with urlopen(base + "/api/health", timeout=5) as r:
                             h = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(h["version"], "1.0.0")
+                    self.assertEqual(h["version"], community.VERSION)
                     self.assertIn("disk", h)
                     self.assertIn("config", h)
 

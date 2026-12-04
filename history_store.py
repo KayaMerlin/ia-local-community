@@ -83,6 +83,68 @@ class HistoryStore:
                 conn.execute("ALTER TABLE generations ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
             if "notes" not in cols:
                 conn.execute("ALTER TABLE generations ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cloud_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    task TEXT NOT NULL DEFAULT 'chat',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_usd REAL NOT NULL DEFAULT 0.0
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cloud_usage_time ON cloud_usage(created_at DESC)")
+
+    def record_cloud_usage(
+        self,
+        provider: str,
+        model: str,
+        task: str = "chat",
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        estimated_usd: float = 0.0,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO cloud_usage (created_at, provider, model, task, prompt_tokens, completion_tokens, estimated_usd)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (time.time(), str(provider), str(model), str(task), int(prompt_tokens), int(completion_tokens), float(estimated_usd)),
+            )
+            return int(cur.lastrowid)
+
+    def cloud_usage_summary(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT provider, COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(estimated_usd), 0.0) AS estimated_usd
+                FROM cloud_usage GROUP BY provider
+                """
+            ).fetchall()
+        by_provider = {
+            r["provider"]: {
+                "calls": int(r["calls"]),
+                "prompt_tokens": int(r["prompt_tokens"]),
+                "completion_tokens": int(r["completion_tokens"]),
+                "estimated_usd": round(float(r["estimated_usd"]), 6),
+            }
+            for r in rows
+        }
+        return {
+            "total_calls": sum(v["calls"] for v in by_provider.values()),
+            "total_estimated_usd": round(sum(v["estimated_usd"] for v in by_provider.values()), 6),
+            "by_provider": by_provider,
+            "budget_warn_usd": float(config_store.get_setting("cloud_budget_warn_usd", default=1.0) or 1.0),
+        }
 
     def record(
         self,
@@ -332,8 +394,27 @@ def _tokenize(text: str) -> list[str]:
     return [tok.casefold() for tok in TOKEN_RE.findall(text)]
 
 
-def retrieve_chunks(query: str, sources: list[Path], *, top_k: int = 4, chunk_size: int = 900) -> list[dict[str, Any]]:
-    """Rank local document chunks with pure-Python BM25 lexical scoring (no external vector DB)."""
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    return dot / (na * nb)
+
+
+def retrieve_chunks(
+    query: str,
+    sources: list[Path],
+    *,
+    top_k: int = 4,
+    chunk_size: int = 900,
+    use_embeddings: bool = False,
+    embed_model: str | None = None,
+) -> list[dict[str, Any]]:
+    """Rank local document chunks with BM25 or hybrid BM25 + local Ollama embeddings (RRF)."""
     q_tokens = _tokenize(query)
     if not q_tokens:
         raise ValueError("Provide a non-empty question.")
@@ -362,7 +443,7 @@ def retrieve_chunks(query: str, sources: list[Path], *, top_k: int = 4, chunk_si
             df[term] += 1
 
     k1, b = 1.5, 0.75
-    scored: list[dict[str, Any]] = []
+    bm25_scores: list[float] = []
     for doc in corpus:
         dl = len(doc["tokens"])
         score = 0.0
@@ -373,11 +454,40 @@ def retrieve_chunks(query: str, sources: list[Path], *, top_k: int = 4, chunk_si
             idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
             denom = freq + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))
             score += idf * ((freq * (k1 + 1.0)) / max(1e-9, denom))
-        if score > 0:
+        bm25_scores.append(score)
+
+    embed_scores: list[float] | None = None
+    retrieval_mode = "bm25"
+    if use_embeddings:
+        try:
+            # Cap embedding calls for responsiveness on CPU/small GPUs
+            vectors = llm_client.embed_texts([query] + [d["text"] for d in corpus[:120]], model=embed_model)
+            q_vec = vectors[0]
+            doc_vecs = vectors[1:]
+            embed_scores = [_cosine_similarity(q_vec, v) for v in doc_vecs] + [0.0] * max(0, len(corpus) - len(doc_vecs))
+            retrieval_mode = "hybrid_bm25_embeddings"
+        except (OSError, ValueError):
+            embed_scores = None
+            retrieval_mode = "bm25_fallback"
+
+    max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+    scored: list[dict[str, Any]] = []
+    for idx, doc in enumerate(corpus):
+        b_score = bm25_scores[idx]
+        if embed_scores is not None:
+            b_norm = (b_score / max_bm25) if max_bm25 > 0 else 0.0
+            e_norm = max(0.0, embed_scores[idx])
+            combined = 0.45 * b_norm + 0.55 * e_norm
+        else:
+            combined = b_score
+        if combined > 0:
             scored.append({
                 "source": doc["source"],
                 "chunk_index": doc["chunk_index"],
-                "score": round(score, 4),
+                "score": round(combined, 4),
+                "bm25": round(b_score, 4),
+                "semantic": round(embed_scores[idx], 4) if embed_scores is not None else None,
+                "retrieval_mode": retrieval_mode,
                 "text": doc["text"],
             })
 
@@ -393,13 +503,24 @@ def answer_documents(
     backend: str = "ollama",
     top_k: int = 4,
     relay_vram: bool = False,
+    use_embeddings: bool = False,
+    embed_model: str | None = None,
+    cloud_provider: str | None = None,
+    allow_cloud: bool = False,
+    allow_cloud_docs: bool = False,
 ) -> dict[str, Any]:
     """Answer a question strictly grounded in retrieved chunks from local documents."""
-    chunks = retrieve_chunks(question, sources, top_k=top_k)
+    if cloud_provider and (not allow_cloud or not allow_cloud_docs):
+        raise PermissionError(
+            "Privacy shield: sending local document excerpts to a cloud provider requires BOTH "
+            "allow_cloud=True (--allow-cloud) AND allow_cloud_docs=True (--allow-cloud-docs)."
+        )
+    chunks = retrieve_chunks(question, sources, top_k=top_k, use_embeddings=use_embeddings, embed_model=embed_model)
     if not chunks:
         return {
             "answer": "No relevant passages were found in the selected local documents.",
             "chunks": [],
+            "retrieval_mode": "hybrid_bm25_embeddings" if use_embeddings else "bm25",
             "model": model or "",
             "backend": backend,
         }
@@ -415,11 +536,15 @@ def answer_documents(
         backend=backend,
         temperature=0.2,
         relay_vram=relay_vram,
+        cloud_provider=cloud_provider,
+        allow_cloud=allow_cloud,
     )
     return {
         "answer": reply["content"],
         "chunks": chunks,
+        "retrieval_mode": chunks[0].get("retrieval_mode", "bm25"),
         "model": reply["model"],
         "backend": reply["backend"],
+        "used_cloud": bool(reply.get("used_cloud")),
         "elapsed_seconds": reply["elapsed_seconds"],
     }

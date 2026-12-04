@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
+import cloud_client
 import comfy_ws
 import config_store
 import hardware
@@ -33,7 +34,7 @@ import tts_local
 import workflows
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ENDPOINTS = {
     "ollama": ("IA_OLLAMA_URL", "http://127.0.0.1:11434", "/api/version"),
     "openai-llm": ("IA_OPENAI_URL", "http://127.0.0.1:8081", "/v1/models"),
@@ -1643,6 +1644,7 @@ def build_doctor_report() -> dict[str, Any]:
         "executables": executables,
         "optional_packages": optional_packages,
         "services": services,
+        "cloud_providers": cloud_client.list_providers(),
         "disk": disk,
         "config_path": str(config_store.default_config_path()),
         "history_db": str(history_store.default_history_db()),
@@ -1727,7 +1729,7 @@ def main(argv: list[str] | None = None) -> int:
     models_cmd = sub.add_parser("models", help="Search and download models via Hugging Face Hub API and Ollama API.")
     models_cmd.add_argument("args", nargs=argparse.REMAINDER)
 
-    chat_cmd = sub.add_parser("chat", help="Chat with a local loopback LLM (Ollama or OpenAI-compatible server).")
+    chat_cmd = sub.add_parser("chat", help="Chat with a local loopback LLM or opt-in BYOK cloud provider.")
     chat_cmd.add_argument("prompt")
     chat_cmd.add_argument("--model")
     chat_cmd.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
@@ -1735,6 +1737,9 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd.add_argument("--temperature", type=float, default=0.7)
     chat_cmd.add_argument("--stream", action="store_true", help="Stream tokens live to stdout.")
     chat_cmd.add_argument("--relay-vram", action="store_true", help="Free ComfyUI VRAM before LLM inference.")
+    chat_cmd.add_argument("--cloud-provider", choices=sorted(cloud_client.CLOUD_PROVIDERS), help="Optional opt-in BYOK cloud provider.")
+    chat_cmd.add_argument("--routing-mode", choices=["local-only", "local-first", "cloud"], help="Override hybrid routing mode.")
+    chat_cmd.add_argument("--allow-cloud", action="store_true", help="Explicit opt-in to send requests to a BYOK cloud API.")
     chat_cmd.add_argument("--json", action="store_true")
 
     enh_cmd = sub.add_parser("enhance-prompt", help="Expand a short idea into an optimized English image/video prompt.")
@@ -1744,6 +1749,44 @@ def main(argv: list[str] | None = None) -> int:
     enh_cmd.add_argument("--model")
     enh_cmd.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
     enh_cmd.add_argument("--relay-vram", action="store_true")
+    enh_cmd.add_argument("--cloud-provider", choices=sorted(cloud_client.CLOUD_PROVIDERS))
+    enh_cmd.add_argument("--allow-cloud", action="store_true")
+
+    vis_cmd = sub.add_parser("vision", help="Analyze an image: reverse-prompt, scene description, or OCR (local or opt-in cloud).")
+    vis_cmd.add_argument("image", type=Path, help="Path to local image (.png/.jpg/.webp).")
+    vis_cmd.add_argument("--task", choices=["reverse-prompt", "describe", "ocr"], default="reverse-prompt")
+    vis_cmd.add_argument("--prompt", help="Optional custom instruction for vision analysis.")
+    vis_cmd.add_argument("--model", help="Vision model (e.g. qwen2.5vl, llama3.2-vision, gemini-2.5-flash).")
+    vis_cmd.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
+    vis_cmd.add_argument("--cloud-provider", choices=sorted(cloud_client.CLOUD_PROVIDERS))
+    vis_cmd.add_argument("--allow-cloud", action="store_true")
+    vis_cmd.add_argument("--relay-vram", action="store_true")
+    vis_cmd.add_argument("--json", action="store_true")
+
+    cld_cmd = sub.add_parser("cloud", help="Inspect opt-in BYOK cloud providers, token/cost telemetry, or run cloud image generation.")
+    cld_sub = cld_cmd.add_subparsers(dest="cloud_action", required=True)
+    cld_sub.add_parser("providers", help="List supported BYOK cloud providers and env-var status (keys are never printed).")
+    cld_sub.add_parser("usage", help="Show local SQLite summary of estimated cloud API tokens and USD spend.")
+    cld_img = cld_sub.add_parser("image", help="Generate an image via opt-in Hugging Face Inference or OpenAI Images API.")
+    cld_img.add_argument("--prompt", required=True)
+    cld_img.add_argument("--negative", default="")
+    cld_img.add_argument("--provider", choices=["huggingface", "openai"], default="huggingface")
+    cld_img.add_argument("--model")
+    cld_img.add_argument("--width", type=int, default=1024)
+    cld_img.add_argument("--height", type=int, default=1024)
+    cld_img.add_argument("--out", type=Path, required=True, help="New local output image path.")
+    cld_img.add_argument("--allow-cloud", action="store_true", help="Required explicit opt-in for cloud API call.")
+
+    bench_cmd = sub.add_parser("benchmark", help="Run an anonymous multi-GPU LLM/image benchmark and emit Markdown for docs/VALIDATION.md.")
+    bench_cmd.add_argument("--mode", choices=["all", "llm", "image"], default="all")
+    bench_cmd.add_argument("--llm-model")
+    bench_cmd.add_argument("--llm-backend", choices=["auto", "ollama", "openai"], default="auto")
+    bench_cmd.add_argument("--checkpoint", default="auto")
+    bench_cmd.add_argument("--size", type=int, choices=[512, 768, 1024], default=512)
+    bench_cmd.add_argument("--steps", type=int, default=20)
+    bench_cmd.add_argument("--dry-run", action="store_true", help="Inspect hardware and print planned benchmark without running models.")
+    bench_cmd.add_argument("--save-report", type=Path, help="Save anonymous Markdown report to a new external file.")
+    bench_cmd.add_argument("--json", action="store_true")
 
     code = sub.add_parser("code", help="Start OpenCode in the selected project.")
     code.add_argument("project", type=Path)
@@ -1885,12 +1928,17 @@ def main(argv: list[str] | None = None) -> int:
     video_smoke.add_argument("--allow-low-memory", action="store_true")
     video_smoke.add_argument("--measure", action="store_true")
 
-    docs_qa = sub.add_parser("docs-qa", help="Ask grounded questions over local .txt/.md/.pdf files completely offline.")
+    docs_qa = sub.add_parser("docs-qa", help="Ask grounded questions over local .txt/.md/.pdf files (BM25 or hybrid Ollama embeddings).")
     docs_qa.add_argument("question")
     docs_qa.add_argument("sources", nargs="+", type=Path)
     docs_qa.add_argument("--model")
-    docs_qa.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    docs_qa.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
     docs_qa.add_argument("--top-k", type=int, default=4)
+    docs_qa.add_argument("--hybrid-embeddings", action="store_true", help="Combine BM25 with local Ollama embeddings (e.g. nomic-embed-text).")
+    docs_qa.add_argument("--embed-model", help="Local Ollama embedding model (default: nomic-embed-text).")
+    docs_qa.add_argument("--cloud-provider", choices=sorted(cloud_client.CLOUD_PROVIDERS))
+    docs_qa.add_argument("--allow-cloud", action="store_true")
+    docs_qa.add_argument("--allow-cloud-docs", action="store_true", help="Explicit confirmation to send local document excerpts to cloud.")
     docs_qa.add_argument("--relay-vram", action="store_true")
     docs_qa.add_argument("--json", action="store_true")
 
@@ -2033,18 +2081,89 @@ def main(argv: list[str] | None = None) -> int:
                 {"role": "user", "content": args.prompt}
             ]
             if args.stream and not args.json:
-                for chunk in llm_client.stream_chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram):
+                last_evt = None
+                for chunk in llm_client.stream_chat(
+                    msgs, model=args.model, backend=args.backend, temperature=args.temperature,
+                    relay_vram=args.relay_vram, cloud_provider=args.cloud_provider,
+                    allow_cloud=args.allow_cloud, routing_mode=args.routing_mode,
+                ):
                     if chunk.get("delta"):
                         print(chunk["delta"], end="", flush=True)
+                    if chunk.get("done"):
+                        last_evt = chunk
                 print()
+                if last_evt and last_evt.get("used_cloud"):
+                    try:
+                        history_store.HistoryStore().record_cloud_usage(
+                            str(last_evt.get("provider") or args.cloud_provider or "cloud"),
+                            str(last_evt.get("model") or ""),
+                            "chat",
+                            prompt_tokens=int(last_evt.get("prompt_tokens") or 0),
+                            completion_tokens=int(last_evt.get("eval_count") or 0),
+                            estimated_usd=float(last_evt.get("estimated_usd") or 0.0),
+                        )
+                    except Exception:
+                        pass
             else:
-                out = llm_client.chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram)
+                out = llm_client.chat(
+                    msgs, model=args.model, backend=args.backend, temperature=args.temperature,
+                    relay_vram=args.relay_vram, cloud_provider=args.cloud_provider,
+                    allow_cloud=args.allow_cloud, routing_mode=args.routing_mode,
+                )
+                if out.get("used_cloud"):
+                    try:
+                        history_store.HistoryStore().record_cloud_usage(
+                            str(out.get("provider") or args.cloud_provider or "cloud"),
+                            str(out.get("model") or ""),
+                            "chat",
+                            prompt_tokens=int(out.get("prompt_tokens") or 0),
+                            completion_tokens=int(out.get("eval_count") or 0),
+                            estimated_usd=float(out.get("estimated_usd") or 0.0),
+                        )
+                    except Exception:
+                        pass
                 print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["content"])
         elif args.command == "enhance-prompt":
             out = llm_client.enhance_prompt(
-                args.idea, mode=args.mode, style=args.style, model=args.model, backend=args.backend, relay_vram=args.relay_vram,
+                args.idea, mode=args.mode, style=args.style, model=args.model, backend=args.backend,
+                relay_vram=args.relay_vram, cloud_provider=args.cloud_provider, allow_cloud=args.allow_cloud,
             )
             print(json.dumps(out, indent=2, ensure_ascii=False))
+        elif args.command == "vision":
+            out = llm_client.describe_image(
+                args.image, task=args.task, custom_prompt=args.prompt, model=args.model,
+                backend=args.backend, cloud_provider=args.cloud_provider, allow_cloud=args.allow_cloud,
+                relay_vram=args.relay_vram,
+            )
+            print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["content"])
+        elif args.command == "cloud":
+            if args.cloud_action == "providers":
+                print(json.dumps({"providers": cloud_client.list_providers()}, indent=2, ensure_ascii=False))
+            elif args.cloud_action == "usage":
+                print(json.dumps(history_store.HistoryStore().cloud_usage_summary(), indent=2, ensure_ascii=False))
+            else:
+                res = cloud_client.generate_image_cloud(
+                    args.prompt, provider=args.provider, model=args.model, allow_cloud=args.allow_cloud,
+                    negative=args.negative, width=args.width, height=args.height, output_path=args.out,
+                )
+                try:
+                    history_store.HistoryStore().record_cloud_usage(
+                        res["provider"], res["model"], "image", estimated_usd=float(res.get("estimated_usd") or 0.0),
+                    )
+                except Exception:
+                    pass
+                printable = {k: v for k, v in res.items() if k != "data_base64"}
+                print(json.dumps(printable, indent=2, ensure_ascii=False))
+        elif args.command == "benchmark":
+            import benchmark
+            rep = benchmark.run_benchmark(
+                mode=args.mode, llm_model=args.llm_model, llm_backend=args.llm_backend,
+                checkpoint=args.checkpoint, image_size=args.size, image_steps=args.steps,
+                dry_run=args.dry_run,
+            )
+            if args.save_report:
+                rep["saved_report"] = str(benchmark.save_report(rep, args.save_report))
+            print(json.dumps(rep, indent=2, ensure_ascii=False) if args.json else rep["markdown"])
         elif args.command == "code":
             return coding(args.project, args.model)
         elif args.command == "image":
@@ -2437,7 +2556,9 @@ def main(argv: list[str] | None = None) -> int:
             print(job)
         elif args.command == "docs-qa":
             res = history_store.answer_documents(
-                args.question, args.sources, model=args.model, backend=args.backend, top_k=args.top_k, relay_vram=args.relay_vram,
+                args.question, args.sources, model=args.model, backend=args.backend, top_k=args.top_k,
+                relay_vram=args.relay_vram, use_embeddings=args.hybrid_embeddings, embed_model=args.embed_model,
+                cloud_provider=args.cloud_provider, allow_cloud=args.allow_cloud, allow_cloud_docs=args.allow_cloud_docs,
             )
             print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else res["answer"])
         elif args.command == "speak":

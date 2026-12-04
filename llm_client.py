@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -12,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+import cloud_client
 import config_store
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]*\Z")
@@ -154,6 +158,16 @@ def _normalize_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     return clean_messages
 
 
+def _effective_routing(routing_mode: str | None, cloud_provider: str | None) -> tuple[str, str]:
+    mode = (routing_mode or "").strip().lower()
+    if not mode:
+        mode = "cloud" if cloud_provider else str(config_store.get_setting("routing_mode", default="local-only") or "local-only")
+    if mode not in {"local-only", "local-first", "cloud"}:
+        raise ValueError("routing_mode must be 'local-only', 'local-first', or 'cloud'.")
+    provider = (cloud_provider or "").strip().lower() or str(config_store.get_setting("default_cloud_provider", default="") or "").strip().lower()
+    return mode, provider
+
+
 def chat(
     messages: list[dict[str, str]],
     model: str | None = None,
@@ -163,59 +177,91 @@ def chat(
     num_ctx: int | None = None,
     max_tokens: int = 1024,
     relay_vram: bool = False,
+    cloud_provider: str | None = None,
+    allow_cloud: bool = False,
+    routing_mode: str | None = None,
     timeout: int = 180,
 ) -> dict[str, Any]:
-    """Run a chat turn against loopback Ollama or OpenAI-compatible server (llama-server/LM Studio)."""
-    resolved_backend = resolve_backend(backend)
+    """Run a chat turn against loopback Ollama/OpenAI or opt-in BYOK cloud provider."""
     clean_messages = _normalize_messages(messages)
-
-    selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
-    if not MODEL_RE.fullmatch(selected):
-        raise ValueError("Invalid local LLM model identifier.")
-
-    relayed = release_comfyui_for_llm() if relay_vram else False
-    started = time.monotonic()
-
-    if resolved_backend == "ollama":
-        options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
-        if num_ctx is not None:
-            options["num_ctx"] = int(num_ctx)
-        reply = _http_json(
-            ollama_url(),
-            "/api/chat",
-            {"model": selected, "messages": clean_messages, "stream": False, "options": options},
+    mode, provider = _effective_routing(routing_mode, cloud_provider)
+    if mode == "cloud" or (cloud_provider and mode != "local-first"):
+        if not provider:
+            raise ValueError("Select a cloud_provider (e.g. openai, openrouter, groq, gemini, anthropic).")
+        return cloud_client.chat_cloud(
+            clean_messages,
+            provider=provider,
+            model=model or (str(config_store.get_setting("default_cloud_model", default="") or "") or None),
+            allow_cloud=allow_cloud,
+            temperature=temperature,
+            max_tokens=max_tokens,
             timeout=timeout,
         )
-        content = str((reply.get("message") or {}).get("content") or "").strip()
-        eval_count = int(reply.get("eval_count") or 0)
-    else:
-        reply = _http_json(
-            openai_url(),
-            "/v1/chat/completions",
-            {
-                "model": selected,
-                "messages": clean_messages,
-                "temperature": float(temperature),
-                "max_tokens": int(max_tokens),
-                "stream": False,
-            },
-            timeout=timeout,
-        )
-        choices = reply.get("choices") or []
-        content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
-        eval_count = int((reply.get("usage") or {}).get("completion_tokens") or 0)
 
-    elapsed = round(time.monotonic() - started, 3)
-    tps = round(eval_count / elapsed, 2) if eval_count > 0 and elapsed > 0 else 0.0
-    return {
-        "backend": resolved_backend,
-        "model": selected,
-        "content": content,
-        "eval_count": eval_count,
-        "elapsed_seconds": elapsed,
-        "tokens_per_sec": tps,
-        "relayed_vram": relayed,
-    }
+    try:
+        resolved_backend = resolve_backend(backend)
+        selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
+        if not MODEL_RE.fullmatch(selected):
+            raise ValueError("Invalid local LLM model identifier.")
+
+        relayed = release_comfyui_for_llm() if relay_vram else False
+        started = time.monotonic()
+
+        if resolved_backend == "ollama":
+            options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
+            if num_ctx is not None:
+                options["num_ctx"] = int(num_ctx)
+            reply = _http_json(
+                ollama_url(),
+                "/api/chat",
+                {"model": selected, "messages": clean_messages, "stream": False, "options": options},
+                timeout=timeout,
+            )
+            content = str((reply.get("message") or {}).get("content") or "").strip()
+            eval_count = int(reply.get("eval_count") or 0)
+        else:
+            reply = _http_json(
+                openai_url(),
+                "/v1/chat/completions",
+                {
+                    "model": selected,
+                    "messages": clean_messages,
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                    "stream": False,
+                },
+                timeout=timeout,
+            )
+            choices = reply.get("choices") or []
+            content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+            eval_count = int((reply.get("usage") or {}).get("completion_tokens") or 0)
+
+        elapsed = round(time.monotonic() - started, 3)
+        tps = round(eval_count / elapsed, 2) if eval_count > 0 and elapsed > 0 else 0.0
+        return {
+            "backend": resolved_backend,
+            "model": selected,
+            "content": content,
+            "eval_count": eval_count,
+            "elapsed_seconds": elapsed,
+            "tokens_per_sec": tps,
+            "relayed_vram": relayed,
+            "used_cloud": False,
+        }
+    except (OSError, ValueError):
+        if mode == "local-first" and allow_cloud and provider:
+            res = cloud_client.chat_cloud(
+                clean_messages,
+                provider=provider,
+                model=str(config_store.get_setting("default_cloud_model", default="") or "") or None,
+                allow_cloud=True,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+            res["fallback_from_local"] = True
+            return res
+        raise
 
 
 def stream_chat(
@@ -227,90 +273,136 @@ def stream_chat(
     num_ctx: int | None = None,
     max_tokens: int = 1024,
     relay_vram: bool = False,
+    cloud_provider: str | None = None,
+    allow_cloud: bool = False,
+    routing_mode: str | None = None,
     timeout: int = 180,
 ) -> Iterator[dict[str, Any]]:
-    """Stream token deltas live from loopback Ollama NDJSON or OpenAI-compatible SSE."""
-    resolved_backend = resolve_backend(backend)
+    """Stream token deltas live from loopback Ollama/OpenAI or opt-in BYOK cloud provider."""
     clean_messages = _normalize_messages(messages)
-    selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
-    if not MODEL_RE.fullmatch(selected):
-        raise ValueError("Invalid local LLM model identifier.")
+    mode, provider = _effective_routing(routing_mode, cloud_provider)
+    if mode == "cloud" or (cloud_provider and mode != "local-first"):
+        if not provider:
+            raise ValueError("Select a cloud_provider (e.g. openai, openrouter, groq, gemini, anthropic).")
+        yield from cloud_client.stream_chat_cloud(
+            clean_messages,
+            provider=provider,
+            model=model or (str(config_store.get_setting("default_cloud_model", default="") or "") or None),
+            allow_cloud=allow_cloud,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
+        return
+
+    try:
+        resolved_backend = resolve_backend(backend)
+        selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
+        if not MODEL_RE.fullmatch(selected):
+            raise ValueError("Invalid local LLM model identifier.")
+    except (OSError, ValueError):
+        if mode == "local-first" and allow_cloud and provider:
+            yield from cloud_client.stream_chat_cloud(
+                clean_messages,
+                provider=provider,
+                model=str(config_store.get_setting("default_cloud_model", default="") or "") or None,
+                allow_cloud=True,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+            return
+        raise
 
     relayed = release_comfyui_for_llm() if relay_vram else False
     started = time.monotonic()
     full_chunks: list[str] = []
     eval_count = 0
 
-    if resolved_backend == "ollama":
-        options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
-        if num_ctx is not None:
-            options["num_ctx"] = int(num_ctx)
-        payload = {"model": selected, "messages": clean_messages, "stream": True, "options": options}
-        req = Request(
-            ollama_url() + "/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    event = json.loads(line)
-                    if "error" in event:
-                        raise ValueError(f"Ollama stream error: {event['error']}")
-                    delta = str((event.get("message") or {}).get("content") or "")
-                    if delta:
-                        full_chunks.append(delta)
-                        yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected}
-                    if event.get("done"):
-                        eval_count = int(event.get("eval_count") or len(full_chunks))
-                        break
-        except HTTPError as exc:
-            body = exc.read(16_384).decode("utf-8", errors="replace").strip()
-            raise ValueError(f"Local LLM HTTP {exc.code} on /api/chat: {body or exc.reason}") from exc
-    else:
-        payload = {
-            "model": selected,
-            "messages": clean_messages,
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-            "stream": True,
-        }
-        req = Request(
-            openai_url() + "/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-            method="POST",
-        )
-        try:
-            with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or line.startswith(":"):
-                        continue
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            event = json.loads(data_str)
-                        except ValueError:
+    try:
+        if resolved_backend == "ollama":
+            options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
+            if num_ctx is not None:
+                options["num_ctx"] = int(num_ctx)
+            payload = {"model": selected, "messages": clean_messages, "stream": True, "options": options}
+            req = Request(
+                ollama_url() + "/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
+                    for raw_line in response:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
                             continue
-                        choices = event.get("choices") or []
-                        delta = str(((choices[0].get("delta") or {}).get("content") or "") if choices else "")
+                        event = json.loads(line)
+                        if "error" in event:
+                            raise ValueError(f"Ollama stream error: {event['error']}")
+                        delta = str((event.get("message") or {}).get("content") or "")
                         if delta:
                             full_chunks.append(delta)
-                            eval_count += 1
-                            yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected}
-                        usage = event.get("usage") or {}
-                        if usage.get("completion_tokens"):
-                            eval_count = int(usage["completion_tokens"])
-        except HTTPError as exc:
-            body = exc.read(16_384).decode("utf-8", errors="replace").strip()
-            raise ValueError(f"Local LLM HTTP {exc.code} on /v1/chat/completions: {body or exc.reason}") from exc
+                            yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected, "used_cloud": False}
+                        if event.get("done"):
+                            eval_count = int(event.get("eval_count") or len(full_chunks))
+                            break
+            except HTTPError as exc:
+                body = exc.read(16_384).decode("utf-8", errors="replace").strip()
+                raise ValueError(f"Local LLM HTTP {exc.code} on /api/chat: {body or exc.reason}") from exc
+        else:
+            payload = {
+                "model": selected,
+                "messages": clean_messages,
+                "temperature": float(temperature),
+                "max_tokens": int(max_tokens),
+                "stream": True,
+            }
+            req = Request(
+                openai_url() + "/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                method="POST",
+            )
+            try:
+                with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
+                    for raw_line in response:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                event = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            choices = event.get("choices") or []
+                            delta = str(((choices[0].get("delta") or {}).get("content") or "") if choices else "")
+                            if delta:
+                                full_chunks.append(delta)
+                                eval_count += 1
+                                yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected, "used_cloud": False}
+                            usage = event.get("usage") or {}
+                            if usage.get("completion_tokens"):
+                                eval_count = int(usage["completion_tokens"])
+            except HTTPError as exc:
+                body = exc.read(16_384).decode("utf-8", errors="replace").strip()
+                raise ValueError(f"Local LLM HTTP {exc.code} on /v1/chat/completions: {body or exc.reason}") from exc
+    except (OSError, ValueError):
+        if not full_chunks and mode == "local-first" and allow_cloud and provider:
+            yield from cloud_client.stream_chat_cloud(
+                clean_messages,
+                provider=provider,
+                model=str(config_store.get_setting("default_cloud_model", default="") or "") or None,
+                allow_cloud=True,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+            return
+        raise
 
     elapsed = round(time.monotonic() - started, 3)
     tps = round(eval_count / elapsed, 2) if eval_count > 0 and elapsed > 0 else 0.0
@@ -324,7 +416,171 @@ def stream_chat(
         "elapsed_seconds": elapsed,
         "tokens_per_sec": tps,
         "relayed_vram": relayed,
+        "used_cloud": False,
     }
+
+
+def embed_texts(texts: list[str], *, model: str | None = None, timeout: int = 60) -> list[list[float]]:
+    """Compute local text embeddings via loopback Ollama (/api/embed with /api/embeddings fallback)."""
+    if not texts:
+        return []
+    selected = (model or "").strip() or str(config_store.get_setting("default_embed_model", default="nomic-embed-text") or "nomic-embed-text")
+    if not MODEL_RE.fullmatch(selected):
+        raise ValueError("Invalid local embedding model identifier.")
+    try:
+        resp = _http_json(ollama_url(), "/api/embed", {"model": selected, "input": texts}, timeout=timeout)
+        embs = resp.get("embeddings")
+        if isinstance(embs, list) and len(embs) == len(texts):
+            return [[float(x) for x in vec] for vec in embs]
+    except ValueError:
+        pass
+    out: list[list[float]] = []
+    for item in texts:
+        resp = _http_json(ollama_url(), "/api/embeddings", {"model": selected, "prompt": item}, timeout=timeout)
+        vec = resp.get("embedding")
+        if not isinstance(vec, list) or not vec:
+            raise ValueError("Ollama did not return a valid embedding vector.")
+        out.append([float(x) for x in vec])
+    return out
+
+
+def _encode_image_input(source: Path | bytes | str) -> tuple[str, str]:
+    if isinstance(source, Path):
+        resolved = source.expanduser().resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Image file not found: {resolved}")
+        mime, _ = mimetypes.guess_type(resolved.name)
+        return base64.b64encode(resolved.read_bytes()).decode("ascii"), (mime or "image/png")
+    if isinstance(source, (bytes, bytearray)):
+        return base64.b64encode(bytes(source)).decode("ascii"), "image/png"
+    text = str(source or "").strip()
+    if text.startswith("data:") and ";base64," in text:
+        header, b64 = text.split(";base64,", 1)
+        mime = header[5:] or "image/png"
+        return b64.strip(), mime
+    if Path(text).is_file():
+        return _encode_image_input(Path(text))
+    # Validate raw base64
+    base64.b64decode(text, validate=True)
+    return text, "image/png"
+
+
+def describe_image(
+    image_source: Path | bytes | str,
+    *,
+    task: str = "reverse-prompt",
+    custom_prompt: str | None = None,
+    model: str | None = None,
+    backend: str = "auto",
+    cloud_provider: str | None = None,
+    allow_cloud: bool = False,
+    relay_vram: bool = False,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """Multimodal vision analysis: reverse-prompt, scene description, or OCR (local Ollama/OpenAI or opt-in cloud)."""
+    if task not in {"reverse-prompt", "describe", "ocr"}:
+        raise ValueError("Vision task must be 'reverse-prompt', 'describe', or 'ocr'.")
+    b64, mime = _encode_image_input(image_source)
+
+    task_prompts = {
+        "reverse-prompt": (
+            "Analyze this image and write a rich English Stable Diffusion / Flux prompt that recreates its subject, "
+            "composition, camera angle, lighting, palette, and artistic style. "
+            'Reply ONLY as valid JSON with keys "positive" and "negative".'
+        ),
+        "describe": "Describe this image clearly and accurately (subject, setting, lighting, mood, and notable details).",
+        "ocr": "Extract and transcribe all readable text visible in this image faithfully, preserving line breaks.",
+    }
+    user_text = (custom_prompt or "").strip() or task_prompts[task]
+
+    if cloud_provider:
+        res = cloud_client.chat_cloud(
+            [{"role": "user", "content": user_text}],
+            provider=cloud_provider,
+            model=model,
+            allow_cloud=allow_cloud,
+            temperature=0.3 if task == "ocr" else 0.5,
+            max_tokens=800,
+            image_base64=b64,
+            image_mime=mime,
+            timeout=timeout,
+        )
+        content = _strip_think_tags(res["content"])
+    else:
+        resolved_backend = resolve_backend(backend)
+        selected = model or pick_default_model(resolved_backend)
+        if not MODEL_RE.fullmatch(selected):
+            raise ValueError("Invalid local vision model identifier.")
+        relayed = release_comfyui_for_llm() if relay_vram else False
+        started = time.monotonic()
+        if resolved_backend == "ollama":
+            reply = _http_json(
+                ollama_url(),
+                "/api/chat",
+                {
+                    "model": selected,
+                    "messages": [{"role": "user", "content": user_text, "images": [b64]}],
+                    "stream": False,
+                    "options": {"temperature": 0.3 if task == "ocr" else 0.5, "num_predict": 800},
+                },
+                timeout=timeout,
+            )
+            content = _strip_think_tags(str((reply.get("message") or {}).get("content") or ""))
+        else:
+            reply = _http_json(
+                openai_url(),
+                "/v1/chat/completions",
+                {
+                    "model": selected,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_text},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                        ],
+                    }],
+                    "temperature": 0.3 if task == "ocr" else 0.5,
+                    "max_tokens": 800,
+                    "stream": False,
+                },
+                timeout=timeout,
+            )
+            choices = reply.get("choices") or []
+            content = _strip_think_tags(str(((choices[0].get("message") or {}).get("content") or "") if choices else ""))
+        res = {
+            "backend": resolved_backend,
+            "model": selected,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "used_cloud": False,
+            "relayed_vram": relayed,
+        }
+
+    out: dict[str, Any] = {
+        "task": task,
+        "content": content,
+        "backend": res["backend"],
+        "model": res["model"],
+        "elapsed_seconds": res["elapsed_seconds"],
+        "used_cloud": bool(res.get("used_cloud")),
+    }
+    if res.get("estimated_usd") is not None:
+        out["estimated_usd"] = res["estimated_usd"]
+    if task == "reverse-prompt":
+        positive = content
+        negative = "blurry, low quality, deformed, watermark, text"
+        match = re.search(r"\{.*\}", content, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict) and str(parsed.get("positive") or "").strip():
+                    positive = str(parsed["positive"]).strip()
+                    if str(parsed.get("negative") or "").strip():
+                        negative = str(parsed["negative"]).strip()
+            except ValueError:
+                pass
+        out["positive"] = positive
+        out["negative"] = negative
+    return out
 
 
 def _strip_think_tags(text: str) -> str:
@@ -339,8 +595,11 @@ def enhance_prompt(
     model: str | None = None,
     backend: str = "ollama",
     relay_vram: bool = False,
+    cloud_provider: str | None = None,
+    allow_cloud: bool = False,
+    routing_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Use a local LLM to expand a short PT-BR/EN idea into a rich English positive + negative prompt."""
+    """Use a local or opt-in cloud LLM to expand a short idea into an English positive + negative prompt."""
     if not idea.strip():
         raise ValueError("Provide a short idea or prompt to enhance.")
     if mode not in {"image", "video"}:
@@ -360,6 +619,9 @@ def enhance_prompt(
         temperature=0.6,
         max_tokens=400,
         relay_vram=relay_vram,
+        cloud_provider=cloud_provider,
+        allow_cloud=allow_cloud,
+        routing_mode=routing_mode,
     )
     cleaned = _strip_think_tags(result["content"])
     positive = cleaned

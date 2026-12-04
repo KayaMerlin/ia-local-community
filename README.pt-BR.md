@@ -6,13 +6,13 @@ Plataforma modular e 100% local para programação, geração de imagens (única
 
 **Estado validado:** No Windows, validamos leitura de arquivo com uma ferramenta do OpenCode via Ollama, geração SD 1.5 FP16 a 512×512 em uma RTX 3060 Ti de 8 GB, transcrição em CPU e junção local de PDFs. Os novos fluxos de **Web Studio local**, **otimização multi-GPU**, **API do Hugging Face / Ollama**, **imagens contínuas/encadeadas** e **vídeo multi-backend (Wan 2.1 / LTX-Video / Sequência SD / MiniMax H3 corrigido)** possuem testes automatizados offline; a validação em GPU real de cada novo backend segue registrada na [matriz de estabilidade](docs/INTEGRATIONS.md).
 
-### Início em 2 comandos (v1.0.0)
+### Início em 2 comandos (v1.1.0)
 
 1. Diagnostique sua GPU/RAM, disco e serviços locais (ou use `doctor --json`):
    ```text
    python community.py setup
    ```
-2. Abra o **Web Studio local v1.0** (8 abas, sem dependências extras, somente loopback `127.0.0.1`):
+2. Abra o **Web Studio local v1.1** (8 abas, Pincel Canvas, Slider Antes/Depois, Visão, Nuvem BYOK opt-in e Gateway OpenAI `/v1`, sem dependências extras, somente loopback `127.0.0.1`):
    ```text
    python community.py ui --open
    ```
@@ -31,7 +31,12 @@ Execute **python community.py doctor** ou **python community.py hardware** para 
   - **Hugging Face Hub API v2:** `python community.py models search-hf "wan 2.1" --kind video`, `inspect-hf` e `download-hf` com revisão fixada, retomada automática e verificação SHA-256.
 - **Programação:** Instale OpenCode e Ollama. Baixe o modelo com `python community.py models ollama-pull qwen3:1.7b` e execute `python community.py code ./meu-projeto --model qwen3:1.7b`.
 - **Configuração Persistente & Presets (v1.0):** `python community.py config set language pt-BR`, `python community.py config show` (salvo fora do repositório sem segredos) e `python community.py presets` (8 estilos criativos + 3 perfis de qualidade).
-- **Chat Local em Streaming (SSE/NDJSON), Melhorador de Prompts & Revezamento de VRAM:** `python community.py chat "Explique..." --stream --relay-vram` e `python community.py enhance-prompt "barco de papel na chuva" --mode image` (suporta `--backend auto`, Ollama em `IA_OLLAMA_URL` e servidores OpenAI-compatible como `llama-server` / LM Studio em `IA_OPENAI_URL`).
+- **Chat Local em Streaming (SSE/NDJSON), Nuvem Híbrida BYOK (Opt-in), Visão & Gateway OpenAI (`/v1`):**
+  - 100% offline por padrão: `python community.py chat "Explique..." --stream --relay-vram` e `python community.py enhance-prompt "barco de papel na chuva" --mode image`.
+  - **Nuvem Híbrida Opt-in (BYOK):** passe `--allow-cloud --cloud-provider openrouter|openai|groq|deepseek|gemini|anthropic` (chaves lidas **somente** de variáveis de ambiente — nunca gravadas em `config.json`), acompanhe gasto em `python community.py cloud usage` e gere imagens via HF Inference (`FLUX.1-schnell`) ou OpenAI com `python community.py cloud image --allow-cloud --prompt "..." --out foto.png`.
+  - **Visão Multimodal (Prompt Reverso / OCR / Descrição):** `python community.py vision imagem.png --task reverse-prompt` (Ollama `qwen2.5vl`/`llama3.2-vision` ou nuvem opt-in).
+  - **Gateway OpenAI Local:** aponte VS Code, Continue ou Obsidian para `http://127.0.0.1:8765/v1` com o token de sessão para herdar **VRAM Relay** automaticamente.
+- **RAG Híbrido & Benchmark Comunitário:** `python community.py docs-qa "Pergunta?" ./docs --hybrid-embeddings` (BM25 + embeddings locais Ollama `nomic-embed-text`, com escudo de privacidade contra nuvem) e `python community.py benchmark --dry-run`.
 - **Imagens, Presets, Contínuo, LoRAs, ControlNet, Inpainting, Upscale & Flux:**
   - Com preset + contínua encadeada + âncora + LoRA: `python community.py image --checkpoint auto --preset cinematic --quality balanced --prompt "Barco de papel navegando" --lora estilo.safetensors:0.8 --count 6 --chain --anchor-first --relay-vram --wait`
   - ControlNet e Inpainting nativos: `--controlnet control_v11p_sd15_canny_fp16.safetensors --upload-control borda.png` e `--upload-init foto.png --upload-mask mascara.png`
@@ -66,4 +71,4 @@ Para o manual completo passo a passo (instalação, otimização de placas NVIDI
 - `python -B audit_release.py` e `python -B tools/ci_audit.py` auditam a árvore de publicação.
 - `python -B tests/chat-benchmark-qwen35/run_chat_benchmark.py --validate-only` valida os 16 casos de chat.
 
-[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte o [contrato de estabilidade v1.0](docs/STABILITY.md), os [termos de terceiros](THIRD-PARTY.md) e as [notas da v1.0.0](docs/RELEASE-v1.0.0.md).
+[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte o [contrato de estabilidade v1.0](docs/STABILITY.md), os [termos de terceiros](THIRD-PARTY.md) e as [notas da v1.1.0](docs/RELEASE-v1.1.0.md).

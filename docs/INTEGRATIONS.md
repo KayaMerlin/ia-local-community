@@ -1,4 +1,4 @@
-# Integrações / Integrations — v1.0.0
+# Integrações / Integrations — v1.1.0
 
 Estável significa que o fluxo indicado passou em execução real na máquina testada ou pertence ao núcleo determinístico 100% stdlib com contrato SemVer 1.0 ([STABILITY.md](STABILITY.md)). Não implica suporte geral não testado a todos os modelos, drivers ou GPUs. / Stable applies strictly to the core orchestrator and validated configurations below.
 
@@ -13,7 +13,8 @@ Estável significa que o fluxo indicado passou em execução real na máquina te
 
 ## Experimental / Testado Offline (Offline-Verified, Live Multi-GPU Pending)
 
-- **Web Studio Local v1.0.0 (`web_ui.py`):** interface web loopback `127.0.0.1` bilíngue (8 abas) com token CSRF, painel multi-GPU/disco, chat com streaming SSE, melhorador de prompts, busca/download via API, presets criativos, LoRA/ControlNet/Inpainting/Upscale/Flux, progresso WebSocket, importador de workflows, pipelines, RAG offline, TTS leve, histórico SQLite com favoritos/exportação e painel de configuração persistente. Validado em self-check headless e testes de integração loopback.
+- **Web Studio Local v1.1.0 (`web_ui.py`):** interface web loopback `127.0.0.1` bilíngue (8 abas) com token CSRF, painel multi-GPU/disco, chat com streaming SSE, modo híbrido BYOK opt-in, visão multimodal, melhorador de prompts, busca/download via API, presets criativos, pincel Canvas HTML5 para Inpainting, LoRA/ControlNet/Upscale/Flux, imagem em nuvem opt-in, progresso WebSocket, importador de workflows, pipelines, RAG híbrido, benchmark, TTS leve, histórico SQLite com favoritos/slider Antes-Depois/exportação, painel de configuração e gateway OpenAI `/v1`. Validado em self-check headless e testes de integração loopback.
+- **Cliente Nuvem BYOK Opt-in (`cloud_client.py`), Visão Multimodal (`llm_client.describe_image`), RAG Híbrido BM25+Embeddings (`history_store.py`) e Benchmark Comunitário (`benchmark.py`):** cobertos por testes unitários e de protocolo offline (incluindo bloqueio offline por padrão, proteção de segredos em disco, escudo de privacidade `--allow-cloud-docs`, streaming SSE OpenAI/Gemini/Anthropic, HF Inference image e gateway `/v1/chat/completions`). Chamadas ao vivo com chaves reais dependem das credenciais e cotas de cada usuário.
 - **Modo Revezamento de VRAM & Streaming LLM Multi-Backend (`llm_client.py`):** revezamento Ollama ↔ ComfyUI, auto-detecção de backend e streaming NDJSON/SSE contra Ollama e servidores loopback OpenAI-compatible (`IA_OPENAI_URL`). Coberto por testes loopback reais.
 - **WebSocket ComfyUI (`comfy_ws.py`), LoRAs, Âncora de Identidade, ControlNet, Inpainting, Upscale, Flux/SD3.5 e Importador de Workflows (`workflows.py`):** schemas de nós nativos validados no código-fonte upstream do ComfyUI e cobertos por testes automatizados offline (incluindo coalescência TCP pós-handshake RFC 6455).
 - **Histórico SQLite v1.0, RAG Offline BM25 (`history_store.py`), Pipelines (`pipelines.py`) e Narração Leve (`tts_local.py` — Piper ONNX / espeak / SAPI):** cobertos por testes unitários e de migração offline; validação ao vivo em múltiplas GPUs segue aberta à comunidade.

@@ -1,4 +1,4 @@
-"""Zero-dependency loopback Web Studio v1.0.0 for IA-Local-Community."""
+"""Zero-dependency loopback Web Studio v1.1.0 for IA-Local-Community (Local-First + Opt-in BYOK Cloud + OpenAI Gateway)."""
 from __future__ import annotations
 
 import argparse
@@ -19,6 +19,8 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
+import benchmark
+import cloud_client
 import community
 import config_store
 import hardware
@@ -195,13 +197,19 @@ def make_handler(
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, encoded, "application/json; charset=utf-8")
 
+        def _is_authorized(self) -> bool:
+            if self.headers.get("X-Community-Token") == token:
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            return auth == f"Bearer {token}"
+
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             if length < 0 or length > MAX_JSON_BODY:
                 raise ValueError("Request payload size out of bounds.")
             # Always drain small request bodies before replying 403 to avoid TCP RST on Windows.
             raw = self.rfile.read(length) if length else b"{}"
-            if self.headers.get("X-Community-Token") != token:
+            if not self._is_authorized():
                 raise PermissionError("Missing or invalid local session token.")
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
@@ -253,6 +261,26 @@ def make_handler(
                         "path": str(config_store.default_config_path()),
                         "settings": config_store.load_config(),
                     })
+                    return
+                if path == "/api/cloud/providers":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "providers": cloud_client.list_providers(),
+                        "usage": store.cloud_usage_summary(),
+                    })
+                    return
+                if path == "/v1/models":
+                    items: list[dict[str, Any]] = []
+                    for b in ("ollama", "openai"):
+                        try:
+                            for m in llm_client.list_models(b):
+                                items.append({"id": m, "object": "model", "owned_by": f"local:{b}"})
+                        except (OSError, ValueError):
+                            pass
+                    for p in cloud_client.list_providers():
+                        if p["configured"] and "chat" in p["capabilities"]:
+                            items.append({"id": f"cloud:{p['id']}/{p['default_model']}", "object": "model", "owned_by": f"cloud:{p['id']}"})
+                    self._send_json(HTTPStatus.OK, {"object": "list", "data": items})
                     return
                 if path == "/api/comfyui/models":
                     self._send_json(HTTPStatus.OK, {"ok": True, "models": community.list_comfyui_models()})
@@ -410,6 +438,9 @@ def make_handler(
                     self._send_json(HTTPStatus.OK, {"ok": True, "unloaded": unloaded})
                     return
                 if path == "/api/llm/chat/stream":
+                    c_prov = (str(body.get("cloud_provider") or "").strip() or None)
+                    allow_cld = bool(body.get("allow_cloud", False))
+                    rmode = (str(body.get("routing_mode") or "").strip() or None)
                     stream = llm_client.stream_chat(
                         body.get("messages") or [],
                         model=(str(body.get("model") or "").strip() or None),
@@ -417,6 +448,9 @@ def make_handler(
                         temperature=float(body.get("temperature", 0.7)),
                         max_tokens=int(body.get("max_tokens", 1024)),
                         relay_vram=bool(body.get("relay_vram", False)),
+                        cloud_provider=c_prov,
+                        allow_cloud=allow_cld,
+                        routing_mode=rmode,
                     )
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -425,6 +459,18 @@ def make_handler(
                     self.end_headers()
                     try:
                         for chunk in stream:
+                            if chunk.get("done") and chunk.get("used_cloud"):
+                                try:
+                                    store.record_cloud_usage(
+                                        str(chunk.get("provider") or c_prov or "cloud"),
+                                        str(chunk.get("model") or ""),
+                                        "chat",
+                                        prompt_tokens=int(chunk.get("prompt_tokens") or 0),
+                                        completion_tokens=int(chunk.get("eval_count") or 0),
+                                        estimated_usd=float(chunk.get("estimated_usd") or 0.0),
+                                    )
+                                except Exception:
+                                    pass
                             line = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
                             self.wfile.write(line)
                             self.wfile.flush()
@@ -439,6 +485,9 @@ def make_handler(
                             pass
                     return
                 if path == "/api/llm/chat":
+                    c_prov = (str(body.get("cloud_provider") or "").strip() or None)
+                    allow_cld = bool(body.get("allow_cloud", False))
+                    rmode = (str(body.get("routing_mode") or "").strip() or None)
                     reply = llm_client.chat(
                         body.get("messages") or [],
                         model=(str(body.get("model") or "").strip() or None),
@@ -446,7 +495,22 @@ def make_handler(
                         temperature=float(body.get("temperature", 0.7)),
                         max_tokens=int(body.get("max_tokens", 1024)),
                         relay_vram=bool(body.get("relay_vram", False)),
+                        cloud_provider=c_prov,
+                        allow_cloud=allow_cld,
+                        routing_mode=rmode,
                     )
+                    if reply.get("used_cloud"):
+                        try:
+                            store.record_cloud_usage(
+                                str(reply.get("provider") or c_prov or "cloud"),
+                                str(reply.get("model") or ""),
+                                "chat",
+                                prompt_tokens=int(reply.get("prompt_tokens") or 0),
+                                completion_tokens=int(reply.get("eval_count") or 0),
+                                estimated_usd=float(reply.get("estimated_usd") or 0.0),
+                            )
+                        except Exception:
+                            pass
                     self._send_json(HTTPStatus.OK, {"ok": True, "reply": reply})
                     return
                 if path == "/api/llm/enhance":
@@ -455,10 +519,106 @@ def make_handler(
                         mode=str(body.get("mode") or "image"),
                         style=str(body.get("style") or "cinematic"),
                         model=(str(body.get("model") or "").strip() or None),
-                        backend=str(body.get("backend") or "ollama"),
+                        backend=str(body.get("backend") or "auto"),
                         relay_vram=bool(body.get("relay_vram", False)),
+                        cloud_provider=(str(body.get("cloud_provider") or "").strip() or None),
+                        allow_cloud=bool(body.get("allow_cloud", False)),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "enhanced": enhanced})
+                    return
+                if path == "/api/llm/vision":
+                    b64 = str(body.get("data_base64") or "").strip()
+                    if not b64:
+                        raise ValueError("Upload an image first for multimodal vision analysis.")
+                    c_prov = (str(body.get("cloud_provider") or "").strip() or None)
+                    res = llm_client.describe_image(
+                        b64,
+                        task=str(body.get("task") or "reverse-prompt"),
+                        custom_prompt=(str(body.get("custom_prompt") or "").strip() or None),
+                        model=(str(body.get("model") or "").strip() or None),
+                        backend=str(body.get("backend") or "auto"),
+                        cloud_provider=c_prov,
+                        allow_cloud=bool(body.get("allow_cloud", False)),
+                        relay_vram=bool(body.get("relay_vram", False)),
+                    )
+                    if res.get("used_cloud"):
+                        try:
+                            store.record_cloud_usage(str(c_prov or "cloud"), str(res.get("model") or ""), "vision", estimated_usd=float(res.get("estimated_usd") or 0.0))
+                        except Exception:
+                            pass
+                    self._send_json(HTTPStatus.OK, {"ok": True, "vision": res})
+                    return
+                if path == "/api/image/cloud":
+                    res = cloud_client.generate_image_cloud(
+                        str(body.get("prompt") or ""),
+                        provider=str(body.get("provider") or "huggingface"),
+                        model=(str(body.get("model") or "").strip() or None),
+                        allow_cloud=bool(body.get("allow_cloud", False)),
+                        negative=str(body.get("negative") or ""),
+                        width=int(body.get("width") or 1024),
+                        height=int(body.get("height") or 1024),
+                    )
+                    try:
+                        store.record_cloud_usage(res["provider"], res["model"], "image", estimated_usd=float(res.get("estimated_usd") or 0.0))
+                        store.record("image", str(body.get("prompt") or ""), negative=str(body.get("negative") or ""), model=res["model"], backend=f"cloud:{res['provider']}", width=int(body.get("width") or 1024), height=int(body.get("height") or 1024), seconds=res["elapsed_seconds"])
+                    except Exception:
+                        pass
+                    self._send_json(HTTPStatus.OK, {"ok": True, "cloud_image": res})
+                    return
+                if path == "/v1/chat/completions":
+                    # Local OpenAI-compatible gateway (supports VRAM relay + optional X-Allow-Cloud: 1)
+                    raw_model = str(body.get("model") or "").strip()
+                    allow_cld = self.headers.get("X-Allow-Cloud") in {"1", "true", "yes"} or bool(body.get("allow_cloud", False))
+                    c_prov = None
+                    model_name = raw_model or None
+                    if raw_model.startswith("cloud:"):
+                        rest = raw_model[6:]
+                        if "/" in rest:
+                            c_prov, model_name = rest.split("/", 1)
+                        else:
+                            c_prov, model_name = rest, None
+                    messages = body.get("messages") or []
+                    temp = float(body.get("temperature", 0.7))
+                    max_tok = int(body.get("max_tokens", 1024))
+                    relay = bool(config_store.get_setting("relay_vram", default=True))
+                    cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                    created = int(time.time())
+                    if bool(body.get("stream", False)):
+                        stream = llm_client.stream_chat(
+                            messages, model=model_name, backend="auto", temperature=temp, max_tokens=max_tok,
+                            relay_vram=relay, cloud_provider=c_prov, allow_cloud=allow_cld,
+                        )
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        try:
+                            for chunk in stream:
+                                if chunk.get("delta"):
+                                    frame = {
+                                        "id": cid, "object": "chat.completion.chunk", "created": created,
+                                        "model": chunk.get("model") or (model_name or "local"),
+                                        "choices": [{"index": 0, "delta": {"content": chunk["delta"]}, "finish_reason": None}],
+                                    }
+                                    self.wfile.write(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8"))
+                                    self.wfile.flush()
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                            return
+                        return
+                    reply = llm_client.chat(
+                        messages, model=model_name, backend="auto", temperature=temp, max_tokens=max_tok,
+                        relay_vram=relay, cloud_provider=c_prov, allow_cloud=allow_cld,
+                    )
+                    self._send_json(HTTPStatus.OK, {
+                        "id": cid,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": reply["model"],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply["content"]}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": int(reply.get("prompt_tokens") or 0), "completion_tokens": int(reply.get("eval_count") or 0), "total_tokens": int(reply.get("prompt_tokens") or 0) + int(reply.get("eval_count") or 0)},
+                    })
                     return
                 if path == "/api/ollama/pull":
                     tag = str(body.get("model") or "").strip()
@@ -874,11 +1034,37 @@ def make_handler(
                     res = history_store.answer_documents(
                         question, sources,
                         model=(str(body.get("model") or "").strip() or None),
-                        backend=str(body.get("backend") or "ollama"),
+                        backend=str(body.get("backend") or "auto"),
                         top_k=int(body.get("top_k") or 4),
                         relay_vram=bool(body.get("relay_vram", False)),
+                        use_embeddings=bool(body.get("use_embeddings", False)),
+                        embed_model=(str(body.get("embed_model") or "").strip() or None),
+                        cloud_provider=(str(body.get("cloud_provider") or "").strip() or None),
+                        allow_cloud=bool(body.get("allow_cloud", False)),
+                        allow_cloud_docs=bool(body.get("allow_cloud_docs", False)),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "qa": res})
+                    return
+                if path == "/api/tools/benchmark":
+                    if bool(body.get("dry_run", False)):
+                        rep = benchmark.run_benchmark(mode=str(body.get("mode") or "all"), dry_run=True)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "benchmark": rep})
+                        return
+
+                    def run_bench(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        update({"percent": 15.0, "message": "Running standardized multi-GPU benchmark..."})
+                        rep = benchmark.run_benchmark(
+                            mode=str(body.get("mode") or "all"),
+                            llm_model=(str(body.get("llm_model") or "").strip() or None),
+                            checkpoint=str(body.get("checkpoint") or "auto"),
+                            image_size=int(body.get("image_size") or 512),
+                            image_steps=int(body.get("image_steps") or 20),
+                        )
+                        update({"percent": 100.0, "message": "Benchmark finished."})
+                        return rep
+
+                    job = jobs.start("benchmark", "Community Multi-GPU Benchmark", run_bench)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
                     return
                 if path == "/api/tools/speak":
                     text = str(body.get("text") or "").strip()
@@ -948,6 +1134,10 @@ def validate_ui() -> int:
             cfg = json.loads(resp.read().decode("utf-8"))
             if not cfg.get("ok") or "settings" not in cfg:
                 raise RuntimeError("Web Studio /api/config failed self-check.")
+        with urlopen(base + "/api/cloud/providers", timeout=5) as resp:
+            cld = json.loads(resp.read().decode("utf-8"))
+            if not cld.get("ok") or not cld.get("providers"):
+                raise RuntimeError("Web Studio /api/cloud/providers failed self-check.")
         print("Web Studio initialized and validated successfully.")
         return 0
     finally:
@@ -1104,15 +1294,25 @@ HTML_TEMPLATE = """<!doctype html>
         <h2 data-i18n="chat_title">Chat Local (Ollama / llama.cpp / LM Studio)</h2>
         <div class="row">
           <div>
-            <label>Backend LLM</label>
+            <label>Backend LLM Local</label>
             <select id="llmBackend" onchange="loadLlmModels()">
               <option value="ollama">Ollama (127.0.0.1:11434)</option>
               <option value="openai">OpenAI-compatible / llama-server (127.0.0.1:8081)</option>
             </select>
           </div>
           <div>
-            <label>Modelo</label>
+            <label>Modelo Local</label>
             <select id="llmModel"></select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <div>
+            <label>☁️ Provedor Nuvem (BYOK Opt-in)</label>
+            <select id="chatCloudProv"><option value="">(100% Local — sem nuvem)</option></select>
+          </div>
+          <div>
+            <label>Modelo Nuvem (opcional)</label>
+            <input id="chatCloudModel" placeholder="padrão do provedor">
           </div>
         </div>
         <div id="chatBox" class="chat-box"><span class="muted">Converse localmente com privacidade total em loopback.</span></div>
@@ -1125,6 +1325,7 @@ HTML_TEMPLATE = """<!doctype html>
           <button class="btn sec sm" style="flex:0 0 auto" onclick="clearChat()">Limpar</button>
         </div>
         <label class="check"><input type="checkbox" id="chatRelay" checked> <span data-i18n="chk_relay_llm">Modo Revezamento: liberar VRAM do ComfyUI antes do chat</span></label>
+        <label class="check"><input type="checkbox" id="chatAllowCloud"> <span>☁️ Permitir envio à API de Nuvem selecionada (BYOK opt-in; chaves apenas via variável de ambiente)</span></label>
       </div>
 
       <div class="card">
@@ -1135,7 +1336,7 @@ HTML_TEMPLATE = """<!doctype html>
           <div><label>Modo</label><select id="enhMode"><option value="image">Imagem (SD/SDXL/Flux)</option><option value="video">Vídeo (Wan/LTX/MiniMax)</option></select></div>
           <div><label>Estilo</label><select id="enhStyle"><option>cinematic</option><option>photorealistic</option><option>anime</option><option>watercolour illustration</option><option>3d render</option></select></div>
         </div>
-        <button class="btn" style="margin-top:8px;width:100%" onclick="runEnhanceWorkbench()">✨ Expandir Prompt com LLM Local</button>
+        <button class="btn" style="margin-top:8px;width:100%" onclick="runEnhanceWorkbench()">✨ Expandir Prompt com LLM</button>
         <label>Prompt Positivo</label>
         <textarea id="enhPos"></textarea>
         <label>Prompt Negativo</label>
@@ -1144,6 +1345,17 @@ HTML_TEMPLATE = """<!doctype html>
           <button class="btn sec sm" onclick="sendEnhancedTo('image')">→ Usar em Imagens</button>
           <button class="btn sec sm" onclick="sendEnhancedTo('video')">→ Usar em Vídeo</button>
         </div>
+        <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+        <h3>👁️ Visão Multimodal (Imagem → Prompt Reverso / OCR)</h3>
+        <div class="row">
+          <div><label>Imagem local</label><input type="file" id="visFile" accept="image/png,image/jpeg,image/webp"></div>
+          <div><label>Tarefa</label><select id="visTask"><option value="reverse-prompt">Prompt Reverso (SD/Flux)</option><option value="describe">Descrever Cena</option><option value="ocr">Extrair Texto (OCR)</option></select></div>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button class="btn sm" onclick="runVisionUi()">👁️ Analisar Imagem</button>
+          <button class="btn sec sm" onclick="sendVisionToImage()">→ Jogar no Prompt de Imagem</button>
+        </div>
+        <textarea id="visOut" style="margin-top:6px;min-height:70px" placeholder="Resultado da visão multimodal aparecerá aqui..."></textarea>
       </div>
     </div>
   </section>
@@ -1283,6 +1495,27 @@ HTML_TEMPLATE = """<!doctype html>
             <div style="max-width:110px"><label>Canal</label><select id="imgMaskCh"><option value="red">red (B&amp;W)</option><option value="alpha">alpha</option></select></div>
             <div><label>Upload máscara</label><input type="file" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'imgMask')"></div>
           </div>
+          <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface2)">
+            <b>🖌️ Editor Visual de Máscara (Canvas HTML5)</b>
+            <div class="row" style="margin-top:6px">
+              <input type="file" id="maskBaseFile" accept="image/png,image/jpeg,image/webp" onchange="loadMaskCanvasImage(this)">
+              <label style="margin:0;flex:0 0 auto">Pincel <input id="maskBrush" type="range" min="6" max="64" value="24" style="width:90px"></label>
+              <button class="btn sec sm" style="flex:0 0 auto" onclick="clearMaskCanvas()">Limpar</button>
+              <button class="btn sm" style="flex:0 0 auto" onclick="applyCanvasMask()">Usar Base + Máscara</button>
+            </div>
+            <canvas id="maskCanvas" width="384" height="384" style="margin-top:8px;max-width:100%;border-radius:6px;border:1px dashed var(--accent2);cursor:crosshair;background:#090d1a;display:block"></canvas>
+            <div id="maskCanvasMsg" class="muted" style="font-size:12px;margin-top:4px">Carregue uma imagem e pinte em branco a região que deseja repintar (Inpainting).</div>
+          </div>
+        </details>
+
+        <details>
+          <summary>☁️ Gerar Imagem em Nuvem (BYOK Opt-in — HF Flux / OpenAI)</summary>
+          <div class="row" style="margin-top:8px">
+            <div><label>Provedor</label><select id="cloudImgProv"><option value="huggingface">Hugging Face Inference (FLUX.1-schnell)</option><option value="openai">OpenAI Images (gpt-image-1)</option></select></div>
+            <div><label>Modelo (opcional)</label><input id="cloudImgModel" placeholder="padrão do provedor"></div>
+          </div>
+          <label class="check"><input type="checkbox" id="cloudImgAllow"> Autorizo enviar este prompt à API de Nuvem selecionada (requer HF_TOKEN ou OPENAI_API_KEY no ambiente)</label>
+          <button class="btn sm" style="margin-top:6px" onclick="generateCloudImageUi()">☁️ Gerar na Nuvem</button>
         </details>
 
         <details>
@@ -1397,11 +1630,15 @@ HTML_TEMPLATE = """<!doctype html>
 
     <div class="grid">
       <div class="card">
-        <h2>📚 Perguntas sobre Documentos Offline (RAG)</h2>
+        <h2>📚 Perguntas sobre Documentos Offline (RAG Híbrido)</h2>
         <label>Caminhos (.txt, .md, .pdf ou pasta — 1 por linha)</label>
         <textarea id="ragPaths" placeholder="notas.md&#10;manual.pdf"></textarea>
         <label>Pergunta</label>
         <input id="ragQuestion" placeholder="Quais são os requisitos principais?">
+        <div class="row" style="margin-top:6px">
+          <label class="check" style="margin:0"><input type="checkbox" id="ragHybrid"> RAG Híbrido (BM25 + Embeddings Ollama)</label>
+          <input id="ragEmbedModel" value="nomic-embed-text" style="max-width:180px" placeholder="nomic-embed-text">
+        </div>
         <button class="btn sm" style="margin-top:8px" onclick="runDocsQa()">Perguntar ao LLM Local</button>
         <pre id="ragAnswer" style="margin-top:8px;display:none"></pre>
       </div>
@@ -1426,6 +1663,13 @@ HTML_TEMPLATE = """<!doctype html>
         <textarea id="pdfIns" placeholder="parte1.pdf&#10;parte2.pdf"></textarea>
         <button class="btn sm" style="margin-top:8px" onclick="mergePdfUi()">Mesclar PDFs</button>
         <div id="pdfMsg" class="muted" style="margin-top:6px"></div>
+        <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
+        <h3>⚡ Benchmark Multi-GPU Comunitário</h3>
+        <div class="row">
+          <button class="btn sec sm" onclick="runBenchmarkUi(true)">Dry-Run (Hardware)</button>
+          <button class="btn sm" onclick="runBenchmarkUi(false)">Rodar Benchmark</button>
+        </div>
+        <pre id="benchOut" style="margin-top:8px;display:none"></pre>
       </div>
     </div>
   </section>
@@ -1442,6 +1686,7 @@ HTML_TEMPLATE = """<!doctype html>
         <button class="btn sec sm" style="flex:0 0 auto" onclick="exportHistory('json')">Export JSON</button>
         <button class="btn sec sm" style="flex:0 0 auto" onclick="exportHistory('csv')">Export CSV</button>
       </div>
+      <div id="compareSliderBox" style="margin-top:10px;display:none"></div>
       <div id="compareBox" class="grid2" style="margin-top:10px;display:none"></div>
       <div id="histList" style="margin-top:10px" class="muted">Carregando histórico...</div>
     </div>
@@ -1454,18 +1699,22 @@ HTML_TEMPLATE = """<!doctype html>
   <!-- TAB 8: PERSISTENT CONFIG & PROFILE -->
   <section id="tab-config" class="tab">
     <div class="card">
-      <h2 data-i18n="cfg_title">Configurações Persistentes &amp; Perfil Local (v1.0)</h2>
-      <p class="muted">Salvas fora do repositório em <code id="cfgPath">-</code>. Chaves e tokens (como <code>HF_TOKEN</code>) nunca são gravados neste arquivo.</p>
+      <h2 data-i18n="cfg_title">Configurações Persistentes, Nuvem BYOK &amp; Gateway OpenAI (v1.1)</h2>
+      <p class="muted">Salvas fora do repositório em <code id="cfgPath">-</code>. Chaves e tokens (como <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>HF_TOKEN</code>) <b>nunca</b> são gravados neste arquivo.</p>
       <div class="grid2">
         <div>
           <label>ComfyUI URL (loopback)</label><input id="cfgComfyUrl">
           <label>Ollama URL (loopback)</label><input id="cfgOllamaUrl">
           <label>OpenAI-compatible / llama-server URL</label><input id="cfgOpenaiUrl">
           <label>Pasta externa de modelos (models_dir)</label><input id="cfgModelsDir" placeholder="/caminho/externo/modelos">
+          <label>Modo de Roteamento Híbrido</label>
+          <select id="cfgRouting"><option value="local-only">local-only (100% offline padrão)</option><option value="local-first">local-first (fallback nuvem se opt-in)</option><option value="cloud">cloud (provedor BYOK padrão)</option></select>
         </div>
         <div>
           <label>Idioma padrão</label><select id="cfgLang"><option value="pt-BR">Português (pt-BR)</option><option value="en">English (en)</option></select>
           <label>Backend LLM padrão</label><select id="cfgLlmBackend"><option value="auto">auto</option><option value="ollama">ollama</option><option value="openai">openai</option></select>
+          <label>Provedor Nuvem Padrão (BYOK)</label><select id="cfgCloudProv"><option value="">(nenhum)</option><option value="openai">openai</option><option value="openrouter">openrouter</option><option value="groq">groq</option><option value="deepseek">deepseek</option><option value="gemini">gemini</option><option value="anthropic">anthropic</option></select>
+          <label>Modelo de Embeddings (RAG Híbrido)</label><input id="cfgEmbedModel" value="nomic-embed-text">
           <label>Qualidade padrão</label><select id="cfgQuality"><option value="fast-draft">fast-draft</option><option value="balanced">balanced</option><option value="high-detail">high-detail</option></select>
           <label>Porta do Web Studio</label><input id="cfgWebPort" type="number" min="1024" max="65535" value="8765">
           <label class="check"><input type="checkbox" id="cfgRelayVram" checked> Ativar VRAM Relay por padrão</label>
@@ -1476,6 +1725,10 @@ HTML_TEMPLATE = """<!doctype html>
         <button class="btn danger sm" style="flex:0 0 auto" onclick="resetConfigUi()">Restaurar Padrões</button>
       </div>
       <div id="cfgMsg" style="margin-top:8px"></div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+      <h3>☁️ Provedores BYOK (Status das Variáveis de Ambiente) &amp; Gateway OpenAI Local</h3>
+      <p class="muted">Gateway OpenAI-compatible ativo em <code id="gatewayUrl">-</code> (use <code>Authorization: Bearer &lt;token da sessão&gt;</code> em clientes locais como VS Code / Continue / Obsidian).</p>
+      <div id="cloudProvidersTable" class="muted">Carregando provedores...</div>
     </div>
   </section>
 </main>
@@ -1622,6 +1875,7 @@ async function refreshAll() {
   loadComfyModels();
   loadPresets();
   loadLlmModels();
+  loadCloudProviders();
   loadOllama();
   loadPacks();
   loadConfigUi();
@@ -1683,14 +1937,19 @@ async function sendChat() {
   document.getElementById("chatStopBtn").style.display = "inline-block";
   document.getElementById("chatMeta").textContent = "Streaming...";
   try {
+    const cProv = document.getElementById("chatCloudProv")?.value || null;
+    const allowCld = Boolean(document.getElementById("chatAllowCloud")?.checked);
+    const modelSel = cProv ? (document.getElementById("chatCloudModel")?.value.trim() || null) : (document.getElementById("llmModel").value || null);
     const resp = await fetch("/api/llm/chat/stream", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Community-Token": TOKEN},
       body: JSON.stringify({
         messages: chatHistory.slice(0, -1),
-        model: document.getElementById("llmModel").value || null,
+        model: modelSel,
         backend: document.getElementById("llmBackend").value,
         relay_vram: document.getElementById("chatRelay").checked,
+        cloud_provider: cProv,
+        allow_cloud: allowCld,
       }),
       signal: chatAbort.signal,
     });
@@ -1717,7 +1976,9 @@ async function sendChat() {
           if (evt.error) { replyMsg.content += "\\n[Error: " + evt.error + "]"; }
           else if (evt.delta) { replyMsg.content += evt.delta; }
           if (evt.done && evt.elapsed_seconds != null) {
-            document.getElementById("chatMeta").textContent = `${evt.backend}/${evt.model} · ${evt.eval_count || 0} tok · ${evt.elapsed_seconds}s (${evt.tokens_per_sec || 0} tok/s)`;
+            const usd = evt.estimated_usd ? ` · ~$${evt.estimated_usd}` : "";
+            document.getElementById("chatMeta").textContent = `${evt.backend}/${evt.model} · ${evt.eval_count || 0} tok · ${evt.elapsed_seconds}s (${evt.tokens_per_sec || 0} tok/s)${usd}`;
+            if (evt.used_cloud) loadCloudProviders();
           }
           renderChat();
         } catch (_) {}
@@ -2124,10 +2385,181 @@ async function runStoryboardPipe() {
 async function runDocsQa() {
   const sources = document.getElementById("ragPaths").value.split("\\n").map(s => s.trim()).filter(Boolean);
   const question = document.getElementById("ragQuestion").value.trim();
-  const res = await apiPost("/api/tools/docs-qa", {sources, question, model: document.getElementById("llmModel").value || null, backend: document.getElementById("llmBackend").value, relay_vram: true});
+  const res = await apiPost("/api/tools/docs-qa", {
+    sources, question,
+    model: document.getElementById("llmModel").value || null,
+    backend: document.getElementById("llmBackend").value,
+    use_embeddings: Boolean(document.getElementById("ragHybrid")?.checked),
+    embed_model: document.getElementById("ragEmbedModel")?.value.trim() || "nomic-embed-text",
+    relay_vram: true,
+  });
   const pre = document.getElementById("ragAnswer");
   pre.style.display = "block";
-  pre.textContent = res.ok ? res.qa.answer : ("Error: " + res.error);
+  pre.textContent = res.ok ? `[${res.qa.retrieval_mode || "bm25"}]\n` + res.qa.answer : ("Error: " + res.error);
+}
+async function loadCloudProviders() {
+  const res = await apiGet("/api/cloud/providers");
+  if (!res.ok) return;
+  const provs = res.providers || [];
+  const chatProvs = provs.filter(p => (p.capabilities || []).includes("chat"));
+  const sel = document.getElementById("chatCloudProv");
+  if (sel) {
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">(100% Local — sem nuvem)</option>` + chatProvs.map(p =>
+      `<option value="${esc(p.id)}">${esc(p.name)} (${p.configured ? "✓ " + p.env_var : "✗ falta " + p.env_var})</option>`
+    ).join("");
+    if (prev) sel.value = prev;
+  }
+  const gw = document.getElementById("gatewayUrl");
+  if (gw) gw.textContent = location.origin + "/v1";
+  const tbl = document.getElementById("cloudProvidersTable");
+  if (tbl) {
+    const u = res.usage || {};
+    const rows = provs.map(p =>
+      `<tr><td><b>${esc(p.name)}</b></td><td><code>${esc(p.env_var)}</code></td><td><span class="badge ${p.configured ? 'b-ok' : 'b-warn'}">${p.configured ? 'Configurada' : 'Ausente'}</span></td><td>${esc(p.default_model)}</td></tr>`
+    ).join("");
+    tbl.innerHTML = `<p class="muted">Chamadas nuvem registradas: <b>${u.total_calls || 0}</b> · Custo estimado acumulado: <b>$${u.total_estimated_usd || 0}</b></p><table><tr><th>Provedor</th><th>Variável de Ambiente</th><th>Status</th><th>Modelo Padrão</th></tr>${rows}</table>`;
+  }
+}
+let lastVisionPrompt = {positive: "", negative: ""};
+async function runVisionUi() {
+  const file = document.getElementById("visFile")?.files?.[0];
+  if (!file) return alert("Selecione uma imagem primeiro.");
+  const reader = new FileReader();
+  reader.onload = async () => {
+    document.getElementById("visOut").value = "Analisando imagem...";
+    const cProv = document.getElementById("chatCloudProv")?.value || null;
+    const res = await apiPost("/api/llm/vision", {
+      data_base64: reader.result,
+      task: document.getElementById("visTask").value,
+      model: cProv ? (document.getElementById("chatCloudModel")?.value.trim() || null) : (document.getElementById("llmModel").value || null),
+      backend: document.getElementById("llmBackend").value,
+      cloud_provider: cProv,
+      allow_cloud: Boolean(document.getElementById("chatAllowCloud")?.checked),
+      relay_vram: document.getElementById("chatRelay").checked,
+    });
+    if (!res.ok) { document.getElementById("visOut").value = "Error: " + res.error; return; }
+    const v = res.vision;
+    lastVisionPrompt = {positive: v.positive || v.content, negative: v.negative || ""};
+    document.getElementById("visOut").value = v.positive ? (v.positive + (v.negative ? "\n\nNegative: " + v.negative : "")) : v.content;
+    if (v.used_cloud) loadCloudProviders();
+  };
+  reader.readAsDataURL(file);
+}
+function sendVisionToImage() {
+  const pos = lastVisionPrompt.positive || document.getElementById("visOut").value.trim();
+  if (!pos) return;
+  document.getElementById("imgPrompt").value = pos;
+  if (lastVisionPrompt.negative) document.getElementById("imgNeg").value = lastVisionPrompt.negative;
+  openTab("images");
+}
+async function generateCloudImageUi() {
+  const prompt = document.getElementById("imgPrompt").value.trim();
+  if (!prompt) return alert("Digite um prompt de imagem primeiro.");
+  const res = await apiPost("/api/image/cloud", {
+    prompt,
+    negative: document.getElementById("imgNeg").value,
+    provider: document.getElementById("cloudImgProv").value,
+    model: document.getElementById("cloudImgModel").value.trim() || null,
+    width: Number(document.getElementById("imgW").value || 1024),
+    height: Number(document.getElementById("imgH").value || 1024),
+    allow_cloud: Boolean(document.getElementById("cloudImgAllow").checked),
+  });
+  if (!res.ok) return alert(res.error);
+  const ci = res.cloud_image;
+  document.getElementById("imgStatus").innerHTML = `<span class="badge b-ok">Cloud ${esc(ci.provider)}/${esc(ci.model)} (${ci.elapsed_seconds}s)</span>`;
+  document.getElementById("imgGallery").innerHTML = `<div class="shot"><img src="data:${esc(ci.content_type)};base64,${ci.data_base64}"><div class="meta">☁️ ${esc(ci.provider)} · ${esc(ci.model)}</div></div>`;
+  loadCloudProviders();
+}
+async function runBenchmarkUi(dryRun) {
+  const pre = document.getElementById("benchOut");
+  pre.style.display = "block";
+  pre.textContent = dryRun ? "Detectando hardware..." : "Executando benchmark local...";
+  const res = await apiPost("/api/tools/benchmark", {mode: "all", dry_run: dryRun});
+  if (!res.ok) { pre.textContent = "Error: " + res.error; return; }
+  if (res.benchmark) { pre.textContent = res.benchmark.markdown || JSON.stringify(res.benchmark, null, 2); return; }
+  watchJob(res.job.id, job => {
+    if (job.status === "completed") pre.textContent = job.result?.markdown || JSON.stringify(job.result, null, 2);
+    else if (job.status === "failed") pre.textContent = "Error: " + job.error;
+  });
+}
+// Visual HTML5 Canvas Mask Painter for Inpainting
+let maskBaseImg = null;
+let maskBaseDataUrl = null;
+let maskLayerCanvas = null;
+let maskPainting = false;
+function initMaskCanvas() {
+  const c = document.getElementById("maskCanvas");
+  if (!c || c._bound) return;
+  c._bound = true;
+  maskLayerCanvas = document.createElement("canvas");
+  maskLayerCanvas.width = c.width; maskLayerCanvas.height = c.height;
+  const resetLayer = () => {
+    const mctx = maskLayerCanvas.getContext("2d");
+    mctx.fillStyle = "#000000"; mctx.fillRect(0, 0, maskLayerCanvas.width, maskLayerCanvas.height);
+  };
+  resetLayer();
+  const drawPoint = (ev) => {
+    const rect = c.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (c.width / rect.width);
+    const y = (ev.clientY - rect.top) * (c.height / rect.height);
+    const r = Number(document.getElementById("maskBrush")?.value || 24) / 2;
+    const mctx = maskLayerCanvas.getContext("2d");
+    mctx.fillStyle = "#ffffff"; mctx.beginPath(); mctx.arc(x, y, r, 0, Math.PI * 2); mctx.fill();
+    redrawMaskPreview();
+  };
+  c.addEventListener("pointerdown", e => { maskPainting = true; drawPoint(e); });
+  c.addEventListener("pointermove", e => { if (maskPainting) drawPoint(e); });
+  window.addEventListener("pointerup", () => { maskPainting = false; });
+}
+function redrawMaskPreview() {
+  const c = document.getElementById("maskCanvas");
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (maskBaseImg) ctx.drawImage(maskBaseImg, 0, 0, c.width, c.height);
+  else { ctx.fillStyle = "#090d1a"; ctx.fillRect(0, 0, c.width, c.height); }
+  if (maskLayerCanvas) { ctx.save(); ctx.globalAlpha = 0.55; ctx.drawImage(maskLayerCanvas, 0, 0); ctx.restore(); }
+}
+function loadMaskCanvasImage(input) {
+  initMaskCanvas();
+  const file = input.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    maskBaseDataUrl = reader.result;
+    const img = new Image();
+    img.onload = () => {
+      maskBaseImg = img;
+      const c = document.getElementById("maskCanvas");
+      const ratio = Math.min(512 / img.width, 512 / img.height, 1);
+      c.width = Math.max(128, Math.round(img.width * ratio));
+      c.height = Math.max(128, Math.round(img.height * ratio));
+      maskLayerCanvas.width = c.width; maskLayerCanvas.height = c.height;
+      clearMaskCanvas();
+    };
+    img.src = maskBaseDataUrl;
+  };
+  reader.readAsDataURL(file);
+}
+function clearMaskCanvas() {
+  initMaskCanvas();
+  const mctx = maskLayerCanvas.getContext("2d");
+  mctx.fillStyle = "#000000"; mctx.fillRect(0, 0, maskLayerCanvas.width, maskLayerCanvas.height);
+  redrawMaskPreview();
+}
+async function applyCanvasMask() {
+  initMaskCanvas();
+  if (!maskBaseDataUrl) return alert("Carregue uma imagem base no editor de máscara primeiro.");
+  document.getElementById("maskCanvasMsg").textContent = "Enviando imagem base e máscara ao ComfyUI...";
+  const r1 = await apiPost("/api/comfyui/upload", {filename: "inpaint_base.png", data_base64: maskBaseDataUrl});
+  if (!r1.ok) return alert("Falha ao enviar base: " + r1.error);
+  const r2 = await apiPost("/api/comfyui/upload", {filename: "inpaint_mask.png", data_base64: maskLayerCanvas.toDataURL("image/png")});
+  if (!r2.ok) return alert("Falha ao enviar máscara: " + r2.error);
+  document.getElementById("imgInit").value = r1.name;
+  document.getElementById("imgMask").value = r2.name;
+  document.getElementById("imgMaskCh").value = "red";
+  document.getElementById("maskCanvasMsg").innerHTML = `<span class="badge b-ok">Pronto! Base: ${esc(r1.name)} · Máscara: ${esc(r2.name)}</span>`;
 }
 async function runSpeak() {
   const res = await apiPost("/api/tools/speak", {
@@ -2185,6 +2617,9 @@ async function loadConfigUi() {
   document.getElementById("cfgModelsDir").value = s.models_dir || "";
   document.getElementById("cfgLang").value = s.language || "pt-BR";
   document.getElementById("cfgLlmBackend").value = s.default_llm_backend || "auto";
+  if (document.getElementById("cfgRouting")) document.getElementById("cfgRouting").value = s.routing_mode || "local-only";
+  if (document.getElementById("cfgCloudProv")) document.getElementById("cfgCloudProv").value = s.default_cloud_provider || "";
+  if (document.getElementById("cfgEmbedModel")) document.getElementById("cfgEmbedModel").value = s.default_embed_model || "nomic-embed-text";
   document.getElementById("cfgQuality").value = s.default_quality || "balanced";
   document.getElementById("cfgWebPort").value = s.web_port || 8765;
   document.getElementById("cfgRelayVram").checked = Boolean(s.relay_vram);
@@ -2196,6 +2631,9 @@ async function saveConfigUi() {
       ollama_url: document.getElementById("cfgOllamaUrl").value.trim(),
       openai_url: document.getElementById("cfgOpenaiUrl").value.trim(),
       models_dir: document.getElementById("cfgModelsDir").value.trim(),
+      routing_mode: document.getElementById("cfgRouting")?.value || "local-only",
+      default_cloud_provider: document.getElementById("cfgCloudProv")?.value || "",
+      default_embed_model: document.getElementById("cfgEmbedModel")?.value.trim() || "nomic-embed-text",
       language: document.getElementById("cfgLang").value,
       default_llm_backend: document.getElementById("cfgLlmBackend").value,
       default_quality: document.getElementById("cfgQuality").value,
@@ -2237,11 +2675,27 @@ function addCompare(id) {
   compareSlots = [e, ...compareSlots.filter(x => x.id !== id)].slice(0, 2);
   const box = document.getElementById("compareBox");
   box.style.display = "grid";
-  box.innerHTML = compareSlots.map(item => {
+  const imgUrl = (item) => {
     const f = (item.files || [])[0];
-    const media = f ? `<img src="/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}" style="width:100%;border-radius:8px">` : "";
+    return f ? `/api/comfyui/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}` : "";
+  };
+  box.innerHTML = compareSlots.map(item => {
+    const u = imgUrl(item);
+    const media = u ? `<img src="${u}" style="width:100%;border-radius:8px">` : "";
     return `<div class="card" style="margin:0"><h3>#${item.id} · ${esc(item.model)} · seed ${item.seed ?? "-"}</h3>${media}<p class="muted">${esc(item.prompt)}</p></div>`;
   }).join("");
+  const sbox = document.getElementById("compareSliderBox");
+  if (sbox && compareSlots.length === 2 && imgUrl(compareSlots[0]) && imgUrl(compareSlots[1])) {
+    sbox.style.display = "block";
+    sbox.innerHTML = `<div class="card" style="margin:0"><h3>↔️ Comparador Antes / Depois (#${compareSlots[1].id} vs #${compareSlots[0].id})</h3>
+      <div style="position:relative;max-width:640px;margin:8px auto;overflow:hidden;border-radius:8px">
+        <img src="${imgUrl(compareSlots[1])}" style="width:100%;display:block">
+        <img id="cmpTopImg" src="${imgUrl(compareSlots[0])}" style="position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;clip-path:inset(0 50% 0 0)">
+      </div>
+      <input type="range" min="0" max="100" value="50" style="width:100%" oninput="document.getElementById('cmpTopImg').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>`;
+  } else if (sbox) {
+    sbox.style.display = "none";
+  }
 }
 async function delHist(id) {
   await apiPost("/api/history/delete", {id});

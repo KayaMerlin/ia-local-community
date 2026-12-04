@@ -289,6 +289,28 @@ python community.py workflow meu_fluxo_api.json --set 2.text="Novo prompt" --rel
   ia-local ui --open
   ```
 
+### 6.7 Novidades da v1.1.0: Nuvem Híbrida BYOK (Opt-in), Visão Multimodal, Pincel Canvas, RAG Híbrido, Gateway OpenAI e Benchmark
+- **Nuvem Híbrida Opt-in (BYOK — chaves apenas no ambiente, nunca gravadas em `config.json`):**
+  ```text
+  python community.py cloud providers
+  python community.py chat "Compare Flux e SDXL" --cloud-provider openrouter --allow-cloud --stream
+  python community.py cloud image --provider huggingface --allow-cloud --prompt "Paper boat at twilight" --out ./flux.png
+  python community.py cloud usage
+  ```
+  Variáveis de ambiente suportadas: `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` e `HF_TOKEN`. Sem `--allow-cloud`, nenhum dado sai da máquina.
+- **Visão Multimodal (Prompt Reverso, Descrição e OCR):**
+  ```text
+  python community.py vision ./foto.png --task reverse-prompt
+  python community.py vision ./print.png --task ocr --cloud-provider gemini --allow-cloud
+  ```
+- **RAG Híbrido (BM25 + Embeddings Locais via Ollama) com Escudo de Privacidade:**
+  ```text
+  python community.py models ollama-pull nomic-embed-text
+  python community.py docs-qa "Como evitar falta de VRAM?" ./docs --hybrid-embeddings
+  ```
+- **Pincel Canvas HTML5 & Slider Antes/Depois no Web Studio:** na aba **4. Imagens & Flux → ControlNet & Inpainting**, pinte a máscara diretamente sobre a imagem no navegador e clique em **Usar Base + Máscara**; na aba **7. Histórico**, clique **Comparar** em duas imagens para abrir o slider interativo Antes/Depois.
+- **Gateway OpenAI Local (`/v1`) & Benchmark Multi-GPU:** conecte editores locais em `http://127.0.0.1:8765/v1` (com `Authorization: Bearer <token>`) e rode `python community.py benchmark --save-report ./meu-bench.md` para gerar tabela anônima para `docs/VALIDATION.md`.
+
 ---
 
 ## 7. Outros Módulos

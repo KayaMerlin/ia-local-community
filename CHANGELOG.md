@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.0
+
+- **Opt-in BYOK Cloud Hybrid (`cloud_client.py`, `community.py cloud`, `config_store.py`):** offline-by-default (`--allow-cloud`), env-only API keys (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `HF_TOKEN`), HTTPS allowlist without redirects, SSE streaming chat for OpenAI/OpenRouter/Groq/DeepSeek/Gemini/Anthropic, cloud image generation (HF Inference / OpenAI), `local-only`/`local-first`/`cloud` routing, and local SQLite `cloud_usage` telemetry.
+- **Local OpenAI-Compatible Gateway (`web_ui.py`):** `/v1/models` and `/v1/chat/completions` (JSON & SSE) on loopback with Bearer session token auth, automatic VRAM Relay, and opt-in `X-Allow-Cloud: 1`.
+- **Multimodal Vision (`llm_client.describe_image`, `community.py vision`, `/api/llm/vision`):** reverse-prompt, scene description, and OCR over local Ollama/OpenAI vision models or opt-in cloud vision.
+- **Visual Web Studio Upgrades (`web_ui.py`):** zero-dependency HTML5 Canvas mask painter for Inpainting, interactive Before/After comparison slider in History, Cloud BYOK controls & provider env status table, Hybrid RAG toggle, and Benchmark runner.
+- **Hybrid Semantic RAG & Privacy Shield (`history_store.py`, `llm_client.embed_texts`):** BM25 + local Ollama embeddings (`--hybrid-embeddings`) with cosine similarity and graceful `bm25_fallback`, plus double-opt-in `--allow-cloud-docs` privacy guard.
+- **Community Multi-GPU Benchmark (`benchmark.py`, `community.py benchmark`):** standardized anonymous LLM + image benchmark emitting Markdown for `docs/VALIDATION.md`.
+
 ## v1.0.0
 
 - **Persistent External Configuration (`config_store.py` & `community.py config`):** atomic external `config.json` with deterministic precedence (`CLI > env > config.json > defaults`), strict loopback URL validation, secret-key write refusal, export/import, and **Tab 8 (Config & Profile)** in Web Studio.

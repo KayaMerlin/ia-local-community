@@ -197,6 +197,19 @@ python community.py doctor --json
 ```
 Optional editable install (`python -m pip install -e . --no-build-isolation`) exposes `ia-local` and `ia-local-ui` console commands with zero required external packages. See [STABILITY.md](STABILITY.md) for `1.x` compatibility guarantees.
 
+### 6.7 v1.1.0 Hybrid Cloud (BYOK), Multimodal Vision, Canvas Mask Painter, Hybrid RAG, OpenAI Gateway & Benchmark
+```text
+python community.py cloud providers
+python community.py chat "Compare Flux and SDXL" --cloud-provider openrouter --allow-cloud --stream
+python community.py cloud image --provider huggingface --allow-cloud --prompt "Paper boat at twilight" --out ./flux.png
+python community.py cloud usage
+python community.py vision ./photo.png --task reverse-prompt
+python community.py docs-qa "How to avoid VRAM OOM?" ./docs --hybrid-embeddings
+python community.py benchmark --dry-run
+```
+- Cloud APIs stay strictly disabled unless `--allow-cloud` is passed (and `--allow-cloud-docs` for document excerpts). API keys are read exclusively from environment variables (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `HF_TOKEN`) and are never written to `config.json`.
+- In Web Studio, paint inpainting masks directly in the HTML5 Canvas editor (Tab 4), compare any two renders with the interactive Before/After slider (Tab 7), or point local OpenAI-compatible clients at `http://127.0.0.1:8765/v1` using your session Bearer token.
+
 ---
 
 ## 7. Troubleshooting

@@ -1,4 +1,4 @@
-"""Installable source packaging for IA-Local-Community v1.0.0 (zero required dependencies)."""
+"""Installable source packaging for IA-Local-Community v1.1.0 (zero required dependencies)."""
 from pathlib import Path
 from setuptools import setup
 
@@ -7,14 +7,16 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 setup(
     name="ia-local-community",
-    version="1.0.0",
-    description="Local-first AI orchestrator, multi-GPU optimizer, Web Studio, and pipelines for Ollama & ComfyUI.",
+    version="1.1.0",
+    description="Local-first AI orchestrator, multi-GPU optimizer, opt-in BYOK cloud hybrid, Web Studio, and pipelines.",
     long_description=README,
     long_description_content_type="text/markdown",
     license="MIT",
     python_requires=">=3.11",
     py_modules=[
         "audit_release",
+        "benchmark",
+        "cloud_client",
         "comfy_ws",
         "community",
         "config_store",

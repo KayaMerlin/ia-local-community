@@ -1,14 +1,15 @@
 {
   "schema_version": 1,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entrypoint": "community.py",
   "console_scripts": ["ia-local", "ia-local-ui"],
   "python": "3.11 or 3.12 recommended for optional packages",
   "modules": {
     "config_presets": {"commands": ["config", "presets", "doctor", "setup"], "external": [], "notes": "Persistent external config.json (loopback & no-secret validated), 8 style + 3 quality presets, machine-readable doctor --json"},
     "hardware": {"commands": ["hardware", "setup"], "external": [], "notes": "Cross-vendor GPU/RAM detection and optimization flags (NVIDIA, AMD, Intel, Apple Silicon, CPU)"},
-    "interface": {"commands": ["ui", "gui"], "external": ["Tk (optional for desktop helper)"], "notes": "Loopback Web Studio v1.0.0 (zero external deps, 8 tabs, SSE streaming chat, live WebSocket step progress, ControlNet/Inpaint/Upscale, Config panel) and Tk helper"},
-    "llm_chat": {"commands": ["chat", "enhance-prompt"], "external": ["Ollama or loopback OpenAI-compatible server (llama-server/LM Studio)"], "features": ["sse-ndjson-streaming", "auto-backend", "vram-relay", "prompt-enhancer", "storyboard-expander"]},
+    "interface": {"commands": ["ui", "gui"], "external": ["Tk (optional for desktop helper)"], "notes": "Loopback Web Studio v1.1.0 (zero external deps, 8 tabs, Canvas mask painter, Before/After slider, SSE streaming chat, vision, opt-in BYOK cloud, OpenAI /v1 gateway, live WebSocket step progress)"},
+    "llm_chat": {"commands": ["chat", "enhance-prompt", "vision", "cloud"], "external": ["Ollama or loopback OpenAI-compatible server", "optional opt-in BYOK cloud APIs (OpenAI, OpenRouter, Groq, DeepSeek, Gemini, Anthropic, HF Inference)"], "features": ["sse-ndjson-streaming", "auto-backend", "hybrid-local-cloud-routing", "multimodal-vision", "ollama-embeddings", "vram-relay", "prompt-enhancer", "storyboard-expander"]},
+    "benchmark_community": {"commands": ["benchmark"], "external": ["optional Ollama / ComfyUI"], "notes": "Anonymous multi-GPU LLM & image benchmark emitting Markdown for docs/VALIDATION.md"},
     "model_registry": {"commands": ["models"], "external": ["Ollama (optional for /api/pull)", "Hugging Face Hub REST API v2"], "packs": ["sd15-base", "sdxl-base", "sd15-controlnet-canny", "wan21-t2v-1.3b", "ltxv-2b-distilled-fp8", "minimax-h3-singularity-v2-q3"]},
     "coding": {"commands": ["code"], "external": ["OpenCode", "Ollama"], "model": "user-installed model with tools"},
     "images": {"commands": ["image", "upscale", "flux-image", "workflow"], "external": ["ComfyUI"], "packs": ["sd15-base", "sdxl-base", "sd15-controlnet-canny"], "features": ["presets", "single", "continuous-batch", "anchored-chained-img2img", "lora", "controlnet", "inpainting", "upscale", "flux-gguf", "workflow-import", "tiled-vae", "vram-relay"]},

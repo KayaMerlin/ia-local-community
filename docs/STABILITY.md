@@ -4,9 +4,10 @@ Starting with **`v1.0.0`**, IA-Local-Community follows [Semantic Versioning 2.0.
 
 ## Guaranteed Stable Across `1.x`
 
-1. **Loopback-Only & Zero-Secret Security Invariants**
-   - Every service URL (`IA_OLLAMA_URL`, `IA_OPENAI_URL`, `IA_COMFYUI_URL`, `IA_N8N_URL`, `IA_PDF_URL`, `IA_VOICE_URL`, and `config.json`) remains strictly restricted to loopback HTTP (`127.0.0.1`, `localhost`, `::1`) with no credentials or path traversal.
-   - `config_store.py` never writes sensitive keys (`HF_TOKEN`, API keys, passwords, secrets) to disk and refuses paths inside the repository tree.
+1. **Loopback-Only, Opt-in Cloud & Zero-Secret Security Invariants**
+   - Every local service URL (`IA_OLLAMA_URL`, `IA_OPENAI_URL`, `IA_COMFYUI_URL`, `IA_N8N_URL`, `IA_PDF_URL`, `IA_VOICE_URL`, and `config.json`) remains strictly restricted to loopback HTTP (`127.0.0.1`, `localhost`, `::1`) with no credentials or path traversal.
+   - Optional BYOK cloud APIs (`cloud_client.py`, added in `v1.1.0`) stay **disabled by default** and require explicit opt-in (`--allow-cloud`, plus `--allow-cloud-docs` for local document excerpts). Only HTTPS allowlisted provider hosts are contacted (redirects disabled) and API keys are read exclusively from environment variables.
+   - `config_store.py` never writes sensitive keys (`HF_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, passwords, secrets) to disk and refuses paths inside the repository tree.
    - Verified model packs (`modelpacks.py` / `modelpacks.json`) require 40-character commit revisions, exact LFS SHA-256 digests, and safe weight extensions (`.safetensors`, `.gguf`) — pickle-based `.pth`/`.ckpt` files are never auto-downloaded.
    - Web Studio POST endpoints require a per-session `X-Community-Token` header and bind strictly to loopback.
 
