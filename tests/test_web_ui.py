@@ -187,8 +187,13 @@ class WebUITests(unittest.TestCase):
         merge_mock.assert_called_once()
 
     def test_health_and_hf_search_routes(self):
+        import hardware
         fake_services = {k: {"url": "http://127.0.0.1:8000", "reachable": False} for k in community.ENDPOINTS}
-        with patch.object(community, "service_statuses", return_value=fake_services):
+        fake_profile = hardware.build_profile(gpus=[], ram_mib=(16384, 8192))
+        with (
+            patch.object(community, "service_statuses", return_value=fake_services),
+            patch.object(hardware, "build_profile", return_value=fake_profile),
+        ):
             status, health = self._get_json("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(health["ok"])

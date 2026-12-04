@@ -215,6 +215,7 @@ def download(
             meta.unlink(missing_ok=True)
             raise ValueError(f"Downloaded file failed integrity verification: {target.name}")
         _publish_staged(part, target)
+        part.unlink(missing_ok=True)
         meta.unlink(missing_ok=True)
         return
 
