@@ -1,27 +1,46 @@
-"""Measure a child process and system-wide NVIDIA memory, without saving its arguments."""
+"""Measure a child process and system-wide GPU memory (NVIDIA/AMD/Intel/Apple), without saving its arguments."""
 import argparse
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def gpu():
     tool = shutil.which("nvidia-smi")
-    if not tool:
-        return None
+    if tool:
+        try:
+            response = subprocess.run(
+                [tool, "--query-gpu=uuid,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                check=True, capture_output=True, text=True, timeout=3,
+            )
+            return {
+                uuid: {"used_mib": int(used), "total_mib": int(total), "vendor": "nvidia"}
+                for uuid, used, total in (map(str.strip, line.split(",")) for line in response.stdout.splitlines() if line.strip())
+            }
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
     try:
-        response = subprocess.run(
-            [tool, "--query-gpu=uuid,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            check=True, capture_output=True, text=True, timeout=3,
-        )
-        return {
-            uuid: {"used_mib": int(used), "total_mib": int(total)}
-            for uuid, used, total in (map(str.strip, line.split(",")) for line in response.stdout.splitlines())
-        }
-    except (ValueError, OSError, subprocess.SubprocessError):
-        return None
+        import hardware
+        detected = hardware.probe_amd_rocm_gpus() or hardware.probe_intel_xpu_gpus() or hardware.probe_apple_silicon()
+        if detected:
+            return {
+                f"{dev.vendor}-{idx}": {
+                    "used_mib": dev.vram_used_mib or 0,
+                    "total_mib": dev.vram_total_mib,
+                    "vendor": dev.vendor,
+                }
+                for idx, dev in enumerate(detected)
+            }
+    except Exception:
+        pass
+    return None
 
 
 def main():

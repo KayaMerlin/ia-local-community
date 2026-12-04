@@ -1,14 +1,29 @@
-"""Independent local Tk prototype. It displays and copies CLI examples."""
+"""Independent local Tk helper. Displays hardware status, copies CLI commands, and can open Web Studio."""
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk
 
+import hardware
+
 EXAMPLES = {
     "Verificação local": "python community.py doctor",
-    "Programação": "python community.py code ./projeto --model MODELO:TAG",
-    "Imagem, 512 px": 'python community.py image --checkpoint v1-5-pruned-emaonly-fp16.safetensors --prompt "Barco de papel em uma poça" --size 512',
+    "Diagnóstico & Guia (Setup)": "python community.py setup",
+    "Otimização Multi-GPU": "python community.py hardware",
+    "Interface Web Studio": "python community.py ui --open",
+    "Modelos (Catálogo Ollama)": "python community.py models ollama-catalog",
+    "Modelos (Buscar HF API)": 'python community.py models search-hf "wan 2.1" --kind video',
+    "Programação": "python community.py code ./projeto --model qwen3:1.7b",
+    "Imagem, 512 px": 'python community.py image --checkpoint v1-5-pruned-emaonly-fp16.safetensors --prompt "Barco de papel em uma poça" --size 512 --wait',
+    "Imagens Contínuas (Img2Img)": 'python community.py image --checkpoint v1-5-pruned-emaonly-fp16.safetensors --prompt "Barco de papel navegando" --count 4 --chain --free-vram --wait',
+    "Vídeo Leve (Wan 2.1)": 'python community.py video --backend wan --allow-experimental --prompt "Red paper boat drifting on water" --measure',
+    "Vídeo Universal (Sequência SD)": 'python community.py video --backend sequence --prompt "Red paper boat drifting on water" --frames 12',
     "Audiovisual experimental": "python modelpacks.py plan minimax-h3-singularity-v2-q3",
-    "Transcrição": "python community.py transcribe audio.wav --device cpu",
+    "Transcrição": "python community.py transcribe audio.wav --device auto",
     "Narração": "python community.py narrate",
     "Automação": "python community.py automation meu-fluxo dados.json",
     "PDF": "python community.py pdf-merge combinado.pdf parte-a.pdf parte-b.pdf",
@@ -17,18 +32,24 @@ EXAMPLES = {
 
 def build(root):
     root.title("IA-Local-Community")
-    root.minsize(660, 460)
-    panel = ttk.Frame(root, padding=24)
+    root.minsize(760, 520)
+    panel = ttk.Frame(root, padding=22)
     panel.pack(fill="both", expand=True)
-    ttk.Label(panel, text="IA-Local-Community", font=("TkDefaultFont", 23, "bold")).pack(anchor="w")
-    ttk.Label(panel, text="Escolha um módulo e copie o comando para o terminal.").pack(anchor="w", pady=(0, 18))
+    ttk.Label(panel, text="IA-Local-Community", font=("TkDefaultFont", 22, "bold")).pack(anchor="w")
+    ttk.Label(panel, text="Escolha um módulo para copiar o comando ou abra o Web Studio local (127.0.0.1).").pack(anchor="w", pady=(0, 10))
+
+    hw_var = tk.StringVar(value="Hardware: clique em 'Detectar GPU' para ver perfil recomendado.")
+    hw_bar = ttk.Frame(panel)
+    hw_bar.pack(fill="x", pady=(0, 12))
+    ttk.Label(hw_bar, textvariable=hw_var).pack(side="left", fill="x", expand=True)
+
     rows = ttk.Frame(panel)
     rows.pack(fill="both", expand=True)
-    selection = tk.Listbox(rows, exportselection=False, height=len(EXAMPLES), width=27)
+    selection = tk.Listbox(rows, exportselection=False, height=min(14, len(EXAMPLES)), width=30)
     selection.pack(side="left", fill="y", padx=(0, 14))
     for option in EXAMPLES:
         selection.insert("end", option)
-    command = tk.Text(rows, height=8, width=44, wrap="word", state="disabled")
+    command = tk.Text(rows, height=10, width=48, wrap="word", state="disabled")
     command.pack(side="left", fill="both", expand=True)
     status = tk.StringVar()
     value = tk.StringVar()
@@ -48,10 +69,26 @@ def build(root):
         root.clipboard_append(value.get())
         status.set("Comando copiado.")
 
+    def detect_hw():
+        profile = hardware.build_profile()
+        gpu = profile.primary_gpu.name if profile.primary_gpu else "CPU-only"
+        hw_var.set(f"Perfil: {profile.tier} | {gpu} | ComfyUI: {' '.join(profile.comfyui_args)}")
+        status.set("Hardware detectado.")
+
+    def open_web_studio():
+        script = Path(__file__).resolve().parent / "web_ui.py"
+        subprocess.Popen([sys.executable, str(script), "--open"])
+        status.set("Web Studio iniciado em http://127.0.0.1:8765")
+
     selection.bind("<<ListboxSelect>>", update)
     selection.selection_set(0)
     update()
-    ttk.Button(panel, text="Copiar comando", command=copy).pack(anchor="e", pady=(14, 4))
+
+    actions = ttk.Frame(panel)
+    actions.pack(fill="x", pady=(14, 4))
+    ttk.Button(actions, text="Detectar GPU", command=detect_hw).pack(side="left")
+    ttk.Button(actions, text="Abrir Web Studio (Local)", command=open_web_studio).pack(side="left", padx=(8, 0))
+    ttk.Button(actions, text="Copiar comando", command=copy).pack(side="right")
     ttk.Label(panel, textvariable=status).pack(anchor="e")
     return selection, value
 

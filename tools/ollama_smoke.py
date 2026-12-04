@@ -1,4 +1,5 @@
-"""Run a tiny local Ollama GPU smoke in an independent temporary model store."""
+"""Run a tiny local Ollama smoke in an independent temporary model store (NVIDIA/AMD/Apple/CPU)."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -14,22 +15,30 @@ from measure import gpu
 MODEL = "qwen2.5:0.5b"
 
 
-def main():
+def main(argv=None):
     import psutil
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-cpu", action="store_true", help="Allow running the isolated smoke without a discrete GPU.")
+    parser.add_argument("--min-free-vram-mib", type=int, default=2048, help="Minimum free GPU memory headroom in MiB.")
+    args = parser.parse_args(argv)
     executable = shutil.which("ollama")
     if not executable:
         raise RuntimeError("Install the upstream Ollama CLI before this optional smoke.")
     adapters = gpu() or {}
-    if len(adapters) != 1 or psutil.virtual_memory().available < 3 * 1024**3:
-        raise RuntimeError("Smoke requires one NVIDIA adapter and at least 3 GiB free RAM.")
-    adapter = next(iter(adapters.values()))
-    if adapter["total_mib"] - adapter["used_mib"] < 4096:
-        raise RuntimeError("Insufficient GPU memory headroom.")
-    activity = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], text=True,
-    )
-    if int(activity.strip()) > 10:
-        raise RuntimeError("The GPU is active. Retry when it is idle.")
+    if psutil.virtual_memory().available < 3 * 1024**3:
+        raise RuntimeError("Smoke requires at least 3 GiB free system RAM.")
+    if not adapters and not args.allow_cpu:
+        raise RuntimeError("No supported GPU telemetry adapter detected. Re-run with --allow-cpu for CPU smoke.")
+    if adapters:
+        adapter = next(iter(adapters.values()))
+        if adapter["total_mib"] - adapter["used_mib"] < args.min_free_vram_mib and not args.allow_cpu:
+            raise RuntimeError("Insufficient GPU memory headroom.")
+        if adapter.get("vendor", "nvidia") == "nvidia" and shutil.which("nvidia-smi"):
+            activity = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], text=True,
+            )
+            if int(activity.splitlines()[0].strip()) > 15:
+                raise RuntimeError("The GPU is active. Retry when it is idle.")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         host = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -70,7 +79,8 @@ def main():
                 }, timeout=120)
                 loaded = api("/api/ps")["models"]
                 model = next(item for item in loaded if item["name"] == MODEL)
-                success = result.get("done") and bool(result.get("response", "").strip()) and model["size_vram"] > 0
+                vram_ok = args.allow_cpu or model["size_vram"] > 0
+                success = result.get("done") and bool(result.get("response", "").strip()) and vram_ok
                 print(json.dumps({
                     "success": success, "version": version, "model": MODEL,
                     "model_digest": model["digest"], "size_bytes": model["size"],
