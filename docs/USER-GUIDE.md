@@ -179,8 +179,23 @@ python community.py pipeline storyboard-to-video "A paper boat sailing through a
 python community.py pipeline audio-to-summary lecture.wav --language en
 python community.py docs-qa "Which ComfyUI flags fit a 6 GB GPU?" ./docs
 python community.py speak "Hello from local narration." --output voice.wav --engine auto
-python community.py history list
+python community.py history list --favorites
+python community.py history export --format csv --out ./history.csv
 ```
+
+### 6.6 v1.0.0 Studio Features: Persistent Config, Presets, Streaming Chat, ControlNet, Inpainting & Upscale
+```text
+python community.py config show
+python community.py config set language en
+python community.py presets
+python community.py chat "Explain GGUF quantization in 3 bullets" --stream --relay-vram
+python community.py image --checkpoint auto --preset cinematic --quality balanced --prompt "Paper boat in rain" --wait
+python community.py image --checkpoint auto --prompt "Paper boat" --controlnet control_v11p_sd15_canny_fp16.safetensors --upload-control edges.png --wait
+python community.py image --checkpoint auto --prompt "Golden boat" --upload-init base.png --upload-mask mask.png --denoise 0.75 --wait
+python community.py upscale ./image.png --scale 2.0 --out ./image_2x.png
+python community.py doctor --json
+```
+Optional editable install (`python -m pip install -e . --no-build-isolation`) exposes `ia-local` and `ia-local-ui` console commands with zero required external packages. See [STABILITY.md](STABILITY.md) for `1.x` compatibility guarantees.
 
 ---
 

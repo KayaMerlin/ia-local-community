@@ -23,6 +23,17 @@
         ["stabilityai/stable-diffusion-xl-base-1.0", "462165984030d82259a11f4367a4eed129e94a7b", "sd_xl_base_1.0.safetensors", "checkpoints", 6938078334, "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b"]
       ]
     },
+    "sd15-controlnet-canny": {
+      "experimental": true,
+      "recommended_vram_mib": 4096,
+      "recommended_ram_mib": 8192,
+      "components": ["ComfyUI (native ControlNetLoader & ControlNetApplyAdvanced)"],
+      "license": "CreativeML Open RAIL-M (ControlNet v1.1)",
+      "license_url": "https://huggingface.co/lllyasviel/ControlNet-v1-1",
+      "assets": [
+        ["comfyanonymous/ControlNet-v1-1_fp16_safetensors", "ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7", "control_v11p_sd15_canny_fp16.safetensors", "controlnet", 722601100, "8932b66e15aae835b3490dbf989f56c253104cee08a88bf21283762f557c9f10"]
+      ]
+    },
     "wan21-t2v-1.3b": {
       "experimental": true,
       "recommended_vram_mib": 6144,

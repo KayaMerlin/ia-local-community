@@ -7,10 +7,12 @@ import os
 import re
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+import config_store
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]*\Z")
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -21,8 +23,14 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _loopback_url(env_key: str, default: str) -> str:
-    url = os.environ.get(env_key, default).rstrip("/")
+def _loopback_url(env_key: str, default: str, cfg_key: str | None = None) -> str:
+    raw_env = os.environ.get(env_key, "").strip()
+    if raw_env:
+        url = raw_env.rstrip("/")
+    elif cfg_key:
+        url = str(config_store.get_setting(cfg_key, default=default) or default).rstrip("/")
+    else:
+        url = default.rstrip("/")
     parsed = urlsplit(url)
     if (
         parsed.scheme != "http"
@@ -39,16 +47,16 @@ def _loopback_url(env_key: str, default: str) -> str:
 
 
 def ollama_url() -> str:
-    return _loopback_url("IA_OLLAMA_URL", "http://127.0.0.1:11434")
+    return _loopback_url("IA_OLLAMA_URL", "http://127.0.0.1:11434", "ollama_url")
 
 
 def openai_url() -> str:
     """Loopback OpenAI-compatible server URL (llama.cpp llama-server, LM Studio, vLLM)."""
-    return _loopback_url("IA_OPENAI_URL", "http://127.0.0.1:8081")
+    return _loopback_url("IA_OPENAI_URL", "http://127.0.0.1:8081", "openai_url")
 
 
 def comfyui_url() -> str:
-    return _loopback_url("IA_COMFYUI_URL", "http://127.0.0.1:8188")
+    return _loopback_url("IA_COMFYUI_URL", "http://127.0.0.1:8188", "comfyui_url")
 
 
 def _http_json(base: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 120) -> Any:
@@ -114,20 +122,23 @@ def pick_default_model(backend: str = "ollama") -> str:
     return installed[0]
 
 
-def chat(
-    messages: list[dict[str, str]],
-    model: str | None = None,
-    *,
-    backend: str = "ollama",
-    temperature: float = 0.7,
-    num_ctx: int | None = None,
-    max_tokens: int = 1024,
-    relay_vram: bool = False,
-    timeout: int = 180,
-) -> dict[str, Any]:
-    """Run a chat turn against loopback Ollama or OpenAI-compatible server (llama-server/LM Studio)."""
-    if backend not in {"ollama", "openai"}:
-        raise ValueError("Backend must be 'ollama' or 'openai'.")
+def resolve_backend(backend: str = "auto") -> str:
+    if backend in {"ollama", "openai"}:
+        return backend
+    if backend != "auto":
+        raise ValueError("Backend must be 'auto', 'ollama', or 'openai'.")
+    preferred = str(config_store.get_setting("default_llm_backend", default="auto") or "auto")
+    order = ["openai", "ollama"] if preferred == "openai" else ["ollama", "openai"]
+    for candidate in order:
+        try:
+            if list_models(candidate):
+                return candidate
+        except (OSError, ValueError):
+            continue
+    return order[0]
+
+
+def _normalize_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     if not messages or not isinstance(messages, list):
         raise ValueError("Provide at least one chat message.")
     clean_messages = []
@@ -140,15 +151,32 @@ def chat(
             clean_messages.append({"role": role, "content": content})
     if not clean_messages:
         raise ValueError("Chat messages cannot all be empty.")
+    return clean_messages
 
-    selected = model or pick_default_model(backend)
+
+def chat(
+    messages: list[dict[str, str]],
+    model: str | None = None,
+    *,
+    backend: str = "ollama",
+    temperature: float = 0.7,
+    num_ctx: int | None = None,
+    max_tokens: int = 1024,
+    relay_vram: bool = False,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """Run a chat turn against loopback Ollama or OpenAI-compatible server (llama-server/LM Studio)."""
+    resolved_backend = resolve_backend(backend)
+    clean_messages = _normalize_messages(messages)
+
+    selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
     if not MODEL_RE.fullmatch(selected):
         raise ValueError("Invalid local LLM model identifier.")
 
     relayed = release_comfyui_for_llm() if relay_vram else False
     started = time.monotonic()
 
-    if backend == "ollama":
+    if resolved_backend == "ollama":
         options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
         if num_ctx is not None:
             options["num_ctx"] = int(num_ctx)
@@ -177,12 +205,124 @@ def chat(
         content = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
         eval_count = int((reply.get("usage") or {}).get("completion_tokens") or 0)
 
+    elapsed = round(time.monotonic() - started, 3)
+    tps = round(eval_count / elapsed, 2) if eval_count > 0 and elapsed > 0 else 0.0
     return {
-        "backend": backend,
+        "backend": resolved_backend,
         "model": selected,
         "content": content,
         "eval_count": eval_count,
-        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "elapsed_seconds": elapsed,
+        "tokens_per_sec": tps,
+        "relayed_vram": relayed,
+    }
+
+
+def stream_chat(
+    messages: list[dict[str, str]],
+    model: str | None = None,
+    *,
+    backend: str = "ollama",
+    temperature: float = 0.7,
+    num_ctx: int | None = None,
+    max_tokens: int = 1024,
+    relay_vram: bool = False,
+    timeout: int = 180,
+) -> Iterator[dict[str, Any]]:
+    """Stream token deltas live from loopback Ollama NDJSON or OpenAI-compatible SSE."""
+    resolved_backend = resolve_backend(backend)
+    clean_messages = _normalize_messages(messages)
+    selected = model or str(config_store.get_setting("default_llm_model", default="") or "") or pick_default_model(resolved_backend)
+    if not MODEL_RE.fullmatch(selected):
+        raise ValueError("Invalid local LLM model identifier.")
+
+    relayed = release_comfyui_for_llm() if relay_vram else False
+    started = time.monotonic()
+    full_chunks: list[str] = []
+    eval_count = 0
+
+    if resolved_backend == "ollama":
+        options: dict[str, Any] = {"temperature": float(temperature), "num_predict": int(max_tokens)}
+        if num_ctx is not None:
+            options["num_ctx"] = int(num_ctx)
+        payload = {"model": selected, "messages": clean_messages, "stream": True, "options": options}
+        req = Request(
+            ollama_url() + "/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    if "error" in event:
+                        raise ValueError(f"Ollama stream error: {event['error']}")
+                    delta = str((event.get("message") or {}).get("content") or "")
+                    if delta:
+                        full_chunks.append(delta)
+                        yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected}
+                    if event.get("done"):
+                        eval_count = int(event.get("eval_count") or len(full_chunks))
+                        break
+        except HTTPError as exc:
+            body = exc.read(16_384).decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Local LLM HTTP {exc.code} on /api/chat: {body or exc.reason}") from exc
+    else:
+        payload = {
+            "model": selected,
+            "messages": clean_messages,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+            "stream": True,
+        }
+        req = Request(
+            openai_url() + "/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        try:
+            with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        choices = event.get("choices") or []
+                        delta = str(((choices[0].get("delta") or {}).get("content") or "") if choices else "")
+                        if delta:
+                            full_chunks.append(delta)
+                            eval_count += 1
+                            yield {"delta": delta, "done": False, "backend": resolved_backend, "model": selected}
+                        usage = event.get("usage") or {}
+                        if usage.get("completion_tokens"):
+                            eval_count = int(usage["completion_tokens"])
+        except HTTPError as exc:
+            body = exc.read(16_384).decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Local LLM HTTP {exc.code} on /v1/chat/completions: {body or exc.reason}") from exc
+
+    elapsed = round(time.monotonic() - started, 3)
+    tps = round(eval_count / elapsed, 2) if eval_count > 0 and elapsed > 0 else 0.0
+    yield {
+        "delta": "",
+        "done": True,
+        "backend": resolved_backend,
+        "model": selected,
+        "content": "".join(full_chunks).strip(),
+        "eval_count": eval_count,
+        "elapsed_seconds": elapsed,
+        "tokens_per_sec": tps,
         "relayed_vram": relayed,
     }
 

@@ -1,22 +1,22 @@
 # IA-Local-Community
 
-[English](README.md) · [Guia Completo](docs/GUIA-COMPLETO.md) · [Guia Multi-GPU](docs/HARDWARE-GUIDE.md) · [Demonstração](docs/demo/README.md) · [Resultados medidos](docs/VALIDATION.md) · [Licenças](COPYRIGHT.md) · [Roteiro](ROADMAP.md)
+[English](README.md) · [Guia Completo](docs/GUIA-COMPLETO.md) · [Guia Multi-GPU](docs/HARDWARE-GUIDE.md) · [Estabilidade v1.0](docs/STABILITY.md) · [Demonstração](docs/demo/README.md) · [Resultados medidos](docs/VALIDATION.md) · [Licenças](COPYRIGHT.md) · [Roteiro](ROADMAP.md)
 
 Plataforma modular e 100% local para programação, geração de imagens (únicas e contínuas/encadeadas), vídeo local multi-backend, download fácil de modelos via API (Ollama e Hugging Face Hub), transcrição, voz, automação e PDFs. Cada módulo pode ser instalado separadamente.
 
 **Estado validado:** No Windows, validamos leitura de arquivo com uma ferramenta do OpenCode via Ollama, geração SD 1.5 FP16 a 512×512 em uma RTX 3060 Ti de 8 GB, transcrição em CPU e junção local de PDFs. Os novos fluxos de **Web Studio local**, **otimização multi-GPU**, **API do Hugging Face / Ollama**, **imagens contínuas/encadeadas** e **vídeo multi-backend (Wan 2.1 / LTX-Video / Sequência SD / MiniMax H3 corrigido)** possuem testes automatizados offline; a validação em GPU real de cada novo backend segue registrada na [matriz de estabilidade](docs/INTEGRATIONS.md).
 
-### Início em 2 comandos
+### Início em 2 comandos (v1.0.0)
 
-1. Diagnostique sua GPU/RAM e veja exatamente o que falta e quais flags usar:
+1. Diagnostique sua GPU/RAM, disco e serviços locais (ou use `doctor --json`):
    ```text
    python community.py setup
    ```
-2. Abra o **Web Studio local** (sem dependências extras, somente loopback `127.0.0.1`):
+2. Abra o **Web Studio local v1.0** (8 abas, sem dependências extras, somente loopback `127.0.0.1`):
    ```text
    python community.py ui --open
    ```
-   Ou abra o auxiliar desktop em Tk (`python community.py gui` ou `python demo_gui.py`).
+   Opcionalmente instale os comandos globais `ia-local` e `ia-local-ui` (zero dependências externas): `python -m pip install -e . --no-build-isolation` — ou abra o auxiliar desktop em Tk (`python community.py gui`).
 
 ![Demonstração da janela de comandos do IA-Local-Community](docs/demo/community-overview.jpg)
 
@@ -30,19 +30,23 @@ Execute **python community.py doctor** ou **python community.py hardware** para 
   - **Ollama API:** `python community.py models ollama-catalog` e `python community.py models ollama-pull qwen3:4b` (também suporta `hf.co/owner/repo:Q4_K_M`).
   - **Hugging Face Hub API v2:** `python community.py models search-hf "wan 2.1" --kind video`, `inspect-hf` e `download-hf` com revisão fixada, retomada automática e verificação SHA-256.
 - **Programação:** Instale OpenCode e Ollama. Baixe o modelo com `python community.py models ollama-pull qwen3:1.7b` e execute `python community.py code ./meu-projeto --model qwen3:1.7b`.
-- **Chat Local, Melhorador de Prompts & Revezamento de VRAM:** `python community.py chat "Explique..." --relay-vram` e `python community.py enhance-prompt "barco de papel na chuva" --mode image` (suporta Ollama em `IA_OLLAMA_URL` e servidores OpenAI-compatible como `llama-server` / LM Studio em `IA_OPENAI_URL`).
-- **Imagens, Contínuo, LoRAs, Âncora & Flux:**
-  - Contínua encadeada com âncora de identidade e LoRA: `python community.py image --checkpoint auto --auto-gpu --prompt "Barco de papel navegando" --lora estilo.safetensors:0.8 --count 6 --chain --anchor-first --relay-vram --wait`
+- **Configuração Persistente & Presets (v1.0):** `python community.py config set language pt-BR`, `python community.py config show` (salvo fora do repositório sem segredos) e `python community.py presets` (8 estilos criativos + 3 perfis de qualidade).
+- **Chat Local em Streaming (SSE/NDJSON), Melhorador de Prompts & Revezamento de VRAM:** `python community.py chat "Explique..." --stream --relay-vram` e `python community.py enhance-prompt "barco de papel na chuva" --mode image` (suporta `--backend auto`, Ollama em `IA_OLLAMA_URL` e servidores OpenAI-compatible como `llama-server` / LM Studio em `IA_OPENAI_URL`).
+- **Imagens, Presets, Contínuo, LoRAs, ControlNet, Inpainting, Upscale & Flux:**
+  - Com preset + contínua encadeada + âncora + LoRA: `python community.py image --checkpoint auto --preset cinematic --quality balanced --prompt "Barco de papel navegando" --lora estilo.safetensors:0.8 --count 6 --chain --anchor-first --relay-vram --wait`
+  - ControlNet e Inpainting nativos: `--controlnet control_v11p_sd15_canny_fp16.safetensors --upload-control borda.png` e `--upload-init foto.png --upload-mask mascara.png`
+  - Upscale 2x/4x (modelo ESRGAN ou Lanczos nativo): `python community.py upscale imagem.png --scale 2.0 --out imagem_2x.png`
   - Flux / SD3.5 GGUF ou FP8: `python community.py flux-image --unet flux1-dev-Q4_K_S.gguf --loader gguf --prompt "Paper boat at twilight" --relay-vram --wait`
   - Importar qualquer workflow API JSON do ComfyUI: `python community.py workflow fluxo_api.json --inspect` ou `--set 2.text="novo prompt" --wait`.
 - **Vídeo Local (Multi-Backend + Preflight + Progresso WebSocket):**
   - Universal (qualquer GPU 4 GB+ / CPU): `python community.py video --backend sequence --prompt "Barco de papel na chuva" --frames 12`
   - Leve nativo ComfyUI (6–12 GB): `python community.py video --backend wan --auto-gpu --allow-experimental --relay-vram --prompt "..." --measure` (ou `--backend ltxv`).
   - MiniMax H3 AV (corrigido com `ref_images.ref_image_0` e `MiniMaxH3SigmaShift`, 12+ GB): `python community.py video --backend minimax-h3 --allow-experimental --prompt "..." --measure`.
-- **Pipelines, Docs Q&A Offline (RAG) & Histórico SQLite:**
-  - Storyboard → MP4 em 1 comando: `python community.py pipeline storyboard-to-video "Barco de papel na chuva" --frames 4`
+- **Pipelines, Docs Q&A Offline (RAG) & Histórico SQLite v1.0:**
+  - Storyboard → MP4 (com narração + mux FFmpeg opcionais): `python community.py pipeline storyboard-to-video "Barco de papel na chuva" --frames 4 --narrate "Era uma vez..." --output-dir ./saida`
+  - Upscale em lote: `python community.py pipeline upscale-batch img1.png img2.png --scale 2.0 --output-dir ./upscaled`
   - Perguntas sobre seus PDFs/MDs/TXTs offline: `python community.py docs-qa "Quais são os requisitos?" ./documentos`
-  - Histórico local: `python community.py history list` (banco SQLite fora do repositório via `IA_HISTORY_DB`).
+  - Histórico local com favoritos, tags e exportação: `python community.py history list --favorites` e `python community.py history export --format csv --out ./historico.csv`.
 - **Narração Leve (sem CVEs):** `python community.py speak "Olá!" --output narracao.wav --engine auto` (suporta Piper ONNX CLI, `espeak-ng` ou Windows SAPI + `--mux-video`). A narração legada do Chatterbox (`narrate`) segue pausada conforme [SECURITY.md](SECURITY.md).
 - **Transcrição:** `python community.py transcribe audio.wav --model small --device auto --language pt` (ou `python community.py pipeline audio-to-summary audio.wav` para resumo + capítulos via Ollama).
 - **Automação & PDFs:** `python community.py automation meu-fluxo dados.json` e `python community.py pdf-merge combinado.pdf parte-a.pdf parte-b.pdf`.
@@ -62,4 +66,4 @@ Para o manual completo passo a passo (instalação, otimização de placas NVIDI
 - `python -B audit_release.py` e `python -B tools/ci_audit.py` auditam a árvore de publicação.
 - `python -B tests/chat-benchmark-qwen35/run_chat_benchmark.py --validate-only` valida os 16 casos de chat.
 
-[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte os [termos de terceiros](THIRD-PARTY.md) e as [notas da v0.3.0](docs/RELEASE-v0.3.0.md).
+[Licença MIT](LICENSE) para código e documentação de autoria do projeto. Consulte o [contrato de estabilidade v1.0](docs/STABILITY.md), os [termos de terceiros](THIRD-PARTY.md) e as [notas da v1.0.0](docs/RELEASE-v1.0.0.md).

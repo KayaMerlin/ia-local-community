@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
+import csv
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import tempfile
 import time
 from typing import Any
 
+import config_store
 import llm_client
 
 ROOT = Path(__file__).resolve().parent
@@ -21,7 +23,7 @@ TOKEN_RE = re.compile(r"[a-zA-Z0-9À-ÿ]{2,}")
 
 
 def default_history_db() -> Path:
-    configured = os.environ.get("IA_HISTORY_DB", "").strip()
+    configured = str(config_store.get_setting("history_db", env_var="IA_HISTORY_DB", default="") or "").strip()
     if configured:
         path = Path(configured).expanduser().resolve()
         if path.is_relative_to(ROOT):
@@ -74,6 +76,13 @@ class HistoryStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_generations_kind_time ON generations(kind, created_at DESC)")
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(generations)").fetchall()}
+            if "favorite" not in cols:
+                conn.execute("ALTER TABLE generations ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+            if "tags" not in cols:
+                conn.execute("ALTER TABLE generations ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
+            if "notes" not in cols:
+                conn.execute("ALTER TABLE generations ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
 
     def record(
         self,
@@ -120,6 +129,7 @@ class HistoryStore:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "id": row["id"],
             "created_at": row["created_at"],
@@ -136,6 +146,9 @@ class HistoryStore:
             "seconds": row["seconds"],
             "files": json.loads(row["files_json"]),
             "params": json.loads(row["params_json"]),
+            "favorite": bool(row["favorite"]) if "favorite" in keys else False,
+            "tags": [t for t in str(row["tags"]).split(",") if t] if "tags" in keys else [],
+            "notes": str(row["notes"]) if "notes" in keys else "",
         }
 
     def list_entries(
@@ -143,18 +156,25 @@ class HistoryStore:
         *,
         kind: str | None = None,
         query: str | None = None,
+        favorites_only: bool = False,
+        tag: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        limit = max(1, min(int(limit), 200))
+        limit = max(1, min(int(limit), 500))
         clauses: list[str] = []
         args: list[Any] = []
         if kind:
             clauses.append("kind = ?")
             args.append(kind)
+        if favorites_only:
+            clauses.append("favorite = 1")
+        if tag and tag.strip():
+            clauses.append("(',' || tags || ',') LIKE ?")
+            args.append(f"%,{tag.strip().lower()},%")
         if query and query.strip():
-            clauses.append("(prompt LIKE ? OR model LIKE ? OR backend LIKE ?)")
+            clauses.append("(prompt LIKE ? OR model LIKE ? OR backend LIKE ? OR tags LIKE ? OR notes LIKE ?)")
             pattern = f"%{query.strip()}%"
-            args.extend([pattern, pattern, pattern])
+            args.extend([pattern, pattern, pattern, pattern, pattern])
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
@@ -162,6 +182,31 @@ class HistoryStore:
                 (*args, limit),
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
+
+    def set_favorite(self, entry_id: int, favorite: bool = True) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE generations SET favorite = ? WHERE id = ?",
+                (1 if favorite else 0, int(entry_id)),
+            )
+            return cur.rowcount > 0
+
+    def update_tags(self, entry_id: int, tags: list[str] | str, notes: str | None = None) -> bool:
+        if isinstance(tags, str):
+            raw_list = [part.strip().lower() for part in tags.split(",") if part.strip()]
+        else:
+            raw_list = [str(part).strip().lower() for part in tags if str(part).strip()]
+        deduped = list(dict.fromkeys(t[:40] for t in raw_list))[:20]
+        joined = ",".join(deduped)
+        with self._connect() as conn:
+            if notes is None:
+                cur = conn.execute("UPDATE generations SET tags = ? WHERE id = ?", (joined, int(entry_id)))
+            else:
+                cur = conn.execute(
+                    "UPDATE generations SET tags = ?, notes = ? WHERE id = ?",
+                    (joined, str(notes)[:1000], int(entry_id)),
+                )
+            return cur.rowcount > 0
 
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -173,11 +218,59 @@ class HistoryStore:
             cur = conn.execute("DELETE FROM generations WHERE id = ?", (int(entry_id),))
             return cur.rowcount > 0
 
+    def export_json(self, out_path: Path | str, *, kind: str | None = None, favorites_only: bool = False) -> Path:
+        target = Path(out_path).expanduser().resolve()
+        if target == ROOT or target.is_relative_to(ROOT):
+            raise ValueError("Export destination must stay outside the repository checkout.")
+        if target.exists():
+            raise FileExistsError(f"Export destination already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        rows = self.list_entries(kind=kind, favorites_only=favorites_only, limit=500)
+        target.write_text(json.dumps({"schema_version": 1, "entries": rows}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return target
+
+    def export_csv(self, out_path: Path | str, *, kind: str | None = None, favorites_only: bool = False) -> Path:
+        target = Path(out_path).expanduser().resolve()
+        if target == ROOT or target.is_relative_to(ROOT):
+            raise ValueError("Export destination must stay outside the repository checkout.")
+        if target.exists():
+            raise FileExistsError(f"Export destination already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        rows = self.list_entries(kind=kind, favorites_only=favorites_only, limit=500)
+        fields = ["id", "created_at", "kind", "favorite", "tags", "model", "backend", "seed", "width", "height", "steps", "cfg", "seconds", "prompt"]
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            for item in rows:
+                writer.writerow({
+                    "id": item["id"],
+                    "created_at": item["created_at"],
+                    "kind": item["kind"],
+                    "favorite": int(item["favorite"]),
+                    "tags": ",".join(item["tags"]),
+                    "model": item["model"],
+                    "backend": item["backend"],
+                    "seed": item["seed"],
+                    "width": item["width"],
+                    "height": item["height"],
+                    "steps": item["steps"],
+                    "cfg": item["cfg"],
+                    "seconds": item["seconds"],
+                    "prompt": item["prompt"],
+                })
+        return target
+
     def stats(self) -> dict[str, Any]:
         with self._connect() as conn:
             rows = conn.execute("SELECT kind, COUNT(*) AS cnt FROM generations GROUP BY kind").fetchall()
+            fav_row = conn.execute("SELECT COUNT(*) AS cnt FROM generations WHERE favorite = 1").fetchone()
         counts = {row["kind"]: int(row["cnt"]) for row in rows}
-        return {"db_path": str(self.path), "total": sum(counts.values()), "by_kind": counts}
+        return {
+            "db_path": str(self.path),
+            "total": sum(counts.values()),
+            "favorites": int(fav_row["cnt"]) if fav_row else 0,
+            "by_kind": counts,
+        }
 
 
 # ---------------------------------------------------------------------------

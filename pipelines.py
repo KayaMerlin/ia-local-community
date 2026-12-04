@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import llm_client
 import tts_local
 
 ROOT = Path(__file__).resolve().parent
-RECIPE_TYPES = {"storyboard-to-video", "audio-to-summary", "docs-qa"}
+RECIPE_TYPES = {"storyboard-to-video", "audio-to-summary", "docs-qa", "upscale-batch"}
 
 
 def run_storyboard_to_video(
@@ -106,14 +107,27 @@ def run_storyboard_to_video(
         raise ValueError(video_done["error"])
 
     narration_result = None
+    muxed_video = None
     if narration_text and narration_text.strip() and output_dir is not None:
         if progress_cb:
-            progress_cb({"percent": 94.0, "message": "Synthesizing optional local narration..."})
+            progress_cb({"percent": 92.0, "message": "Synthesizing optional local narration..."})
         output_dir.mkdir(parents=True, exist_ok=True)
         wav_path = output_dir / "storyboard_narration.wav"
         narration_result = tts_local.synthesize(
             narration_text, wav_path, engine=narration_engine, voice_model=voice_model,
         )
+        video_files = video_done.get("files") or []
+        if video_files and shutil.which("ffmpeg"):
+            if progress_cb:
+                progress_cb({"percent": 97.0, "message": "Muxing video + narration via ffmpeg..."})
+            vf = video_files[0]
+            vid_bytes = community.fetch_comfyui_file(vf["filename"], vf.get("subfolder", ""), vf.get("type", "output"))
+            silent_mp4 = output_dir / "storyboard_silent.mp4"
+            if not silent_mp4.exists():
+                silent_mp4.write_bytes(vid_bytes)
+            mux_target = output_dir / "storyboard_narrated.mp4"
+            if not mux_target.exists():
+                muxed_video = str(tts_local.mux_video_audio(silent_mp4, wav_path, mux_target))
 
     return {
         "pipeline": "storyboard-to-video",
@@ -123,7 +137,40 @@ def run_storyboard_to_video(
         "images": images,
         "video": video_done,
         "narration": narration_result,
+        "muxed_video": muxed_video,
     }
+
+
+def run_upscale_batch(
+    images: list[Path | str],
+    *,
+    upscale_model: str | None = None,
+    scale_by: float = 2.0,
+    method: str = "lanczos",
+    output_dir: Path | None = None,
+    relay_vram: bool = False,
+    allow_low_memory: bool = False,
+) -> dict[str, Any]:
+    """Batch upscale local images through ComfyUI UpscaleModelLoader or ImageScaleBy."""
+    if not images:
+        raise ValueError("Provide at least one image to upscale.")
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    for idx, src in enumerate(images, start=1):
+        src_path = Path(src)
+        out_file = (output_dir / f"upscaled_{idx:03d}_{src_path.stem}.png") if output_dir is not None else None
+        res = community.run_upscale(
+            src_path,
+            upscale_model=upscale_model,
+            scale_by=scale_by,
+            method=method,
+            output_path=out_file,
+            relay_vram=relay_vram and idx == 1,
+            allow_low_memory=allow_low_memory,
+        )
+        items.append(res)
+    return {"pipeline": "upscale-batch", "count": len(items), "items": items}
 
 
 def run_audio_to_summary(
@@ -220,6 +267,20 @@ def run_recipe_file(path: Path) -> dict[str, Any]:
             anchor_interval=int(recipe.get("anchor_interval") or 3),
             tiled_vae=bool(recipe.get("tiled_vae", True)),
             relay_vram=bool(recipe.get("relay_vram", True)),
+            allow_low_memory=bool(recipe.get("allow_low_memory", False)),
+            narration_text=recipe.get("narration_text"),
+            narration_engine=str(recipe.get("narration_engine") or "auto"),
+            voice_model=Path(str(recipe["voice_model"])) if recipe.get("voice_model") else None,
+            output_dir=Path(str(recipe["output_dir"])) if recipe.get("output_dir") else None,
+        )
+    if kind == "upscale-batch":
+        return run_upscale_batch(
+            [Path(str(p)) for p in (recipe.get("images") or [])],
+            upscale_model=recipe.get("upscale_model"),
+            scale_by=float(recipe.get("scale_by") or 2.0),
+            method=str(recipe.get("method") or "lanczos"),
+            output_dir=Path(str(recipe["output_dir"])) if recipe.get("output_dir") else None,
+            relay_vram=bool(recipe.get("relay_vram", False)),
             allow_low_memory=bool(recipe.get("allow_low_memory", False)),
         )
     if kind == "audio-to-summary":

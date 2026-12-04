@@ -1,10 +1,12 @@
-"""Zero-dependency loopback Web Studio v0.3.0 for IA-Local-Community."""
+"""Zero-dependency loopback Web Studio v1.0.0 for IA-Local-Community."""
 from __future__ import annotations
 
 import argparse
 import base64
+import csv
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import mimetypes
 from pathlib import Path
@@ -18,12 +20,14 @@ import uuid
 import webbrowser
 
 import community
+import config_store
 import hardware
 import history_store
 import llm_client
 import model_registry
 import modelpacks
 import pipelines
+import presets
 import tts_local
 import workflows
 
@@ -192,12 +196,13 @@ def make_handler(
             self._send_bytes(status, encoded, "application/json; charset=utf-8")
 
         def _read_json_body(self) -> dict[str, Any]:
-            if self.headers.get("X-Community-Token") != token:
-                raise PermissionError("Missing or invalid local session token.")
             length = int(self.headers.get("Content-Length") or "0")
             if length < 0 or length > MAX_JSON_BODY:
                 raise ValueError("Request payload size out of bounds.")
+            # Always drain small request bodies before replying 403 to avoid TCP RST on Windows.
             raw = self.rfile.read(length) if length else b"{}"
+            if self.headers.get("X-Community-Token") != token:
+                raise PermissionError("Missing or invalid local session token.")
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise ValueError("JSON body must be an object.")
@@ -225,6 +230,8 @@ def make_handler(
                         except (OSError, ValueError):
                             pass
                     profile = hardware.build_profile(comfyui_stats=comfy_stats)
+                    cfg = config_store.load_config()
+                    disk = model_registry.check_disk_space(cfg.get("models_dir") or None)
                     self._send_json(HTTPStatus.OK, {
                         "ok": True,
                         "version": VERSION,
@@ -232,7 +239,19 @@ def make_handler(
                         "hardware": profile.to_dict(),
                         "comfyui_stats": comfy_stats,
                         "queue": queue_info,
+                        "disk": disk,
+                        "config": cfg,
                         "tts_engines": tts_local.available_engines(),
+                    })
+                    return
+                if path == "/api/presets":
+                    self._send_json(HTTPStatus.OK, {"ok": True, **presets.list_presets()})
+                    return
+                if path == "/api/config":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "path": str(config_store.default_config_path()),
+                        "settings": config_store.load_config(),
                     })
                     return
                 if path == "/api/comfyui/models":
@@ -296,12 +315,37 @@ def make_handler(
                 if path == "/api/history":
                     kind = (qs.get("kind") or [None])[0] or None
                     q = (qs.get("q") or [None])[0] or None
+                    tag = (qs.get("tag") or [None])[0] or None
+                    favs = (qs.get("favorites") or ["0"])[0] in {"1", "true", "yes"}
                     limit = int((qs.get("limit") or ["40"])[0])
                     self._send_json(HTTPStatus.OK, {
                         "ok": True,
-                        "entries": store.list_entries(kind=kind, query=q, limit=limit),
+                        "entries": store.list_entries(kind=kind, query=q, favorites_only=favs, tag=tag, limit=limit),
                         "stats": store.stats(),
                     })
+                    return
+                if path == "/api/history/export":
+                    fmt = ((qs.get("format") or ["json"])[0] or "json").lower()
+                    kind = (qs.get("kind") or [None])[0] or None
+                    favs = (qs.get("favorites") or ["0"])[0] in {"1", "true", "yes"}
+                    rows = store.list_entries(kind=kind, favorites_only=favs, limit=500)
+                    if fmt == "csv":
+                        buf = io.StringIO()
+                        fields = ["id", "created_at", "kind", "favorite", "tags", "model", "backend", "seed", "width", "height", "steps", "cfg", "seconds", "prompt"]
+                        writer = csv.DictWriter(buf, fieldnames=fields)
+                        writer.writeheader()
+                        for item in rows:
+                            writer.writerow({
+                                "id": item["id"], "created_at": item["created_at"], "kind": item["kind"],
+                                "favorite": int(item["favorite"]), "tags": ",".join(item["tags"]),
+                                "model": item["model"], "backend": item["backend"], "seed": item["seed"],
+                                "width": item["width"], "height": item["height"], "steps": item["steps"],
+                                "cfg": item["cfg"], "seconds": item["seconds"], "prompt": item["prompt"],
+                            })
+                        self._send_bytes(HTTPStatus.OK, buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8")
+                    else:
+                        payload = json.dumps({"schema_version": 1, "entries": rows}, indent=2, ensure_ascii=False).encode("utf-8")
+                        self._send_bytes(HTTPStatus.OK, payload, "application/json; charset=utf-8")
                     return
                 if path == "/api/jobs":
                     self._send_json(HTTPStatus.OK, {"ok": True, "jobs": jobs.list_recent()})
@@ -349,15 +393,56 @@ def make_handler(
                     uploaded = community.upload_image_to_comfyui(raw, filename=fname, overwrite=True)
                     self._send_json(HTTPStatus.OK, {"ok": True, "name": uploaded})
                     return
+                if path == "/api/config":
+                    if bool(body.get("reset", False)):
+                        settings = config_store.reset_config()
+                    else:
+                        raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
+                        settings = config_store.save_config(raw_settings)
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "path": str(config_store.default_config_path()),
+                        "settings": settings,
+                    })
+                    return
                 if path == "/api/llm/unload":
                     unloaded = llm_client.unload_ollama_models()
                     self._send_json(HTTPStatus.OK, {"ok": True, "unloaded": unloaded})
+                    return
+                if path == "/api/llm/chat/stream":
+                    stream = llm_client.stream_chat(
+                        body.get("messages") or [],
+                        model=(str(body.get("model") or "").strip() or None),
+                        backend=str(body.get("backend") or "auto"),
+                        temperature=float(body.get("temperature", 0.7)),
+                        max_tokens=int(body.get("max_tokens", 1024)),
+                        relay_vram=bool(body.get("relay_vram", False)),
+                    )
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    try:
+                        for chunk in stream:
+                            line = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                        return
+                    except Exception as exc:
+                        try:
+                            err_line = f"data: {json.dumps({'error': str(exc), 'done': True}, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(err_line)
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                     return
                 if path == "/api/llm/chat":
                     reply = llm_client.chat(
                         body.get("messages") or [],
                         model=(str(body.get("model") or "").strip() or None),
-                        backend=str(body.get("backend") or "ollama"),
+                        backend=str(body.get("backend") or "auto"),
                         temperature=float(body.get("temperature", 0.7)),
                         max_tokens=int(body.get("max_tokens", 1024)),
                         relay_vram=bool(body.get("relay_vram", False)),
@@ -469,6 +554,43 @@ def make_handler(
                     deleted = store.delete_entry(int(body.get("id")))
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted})
                     return
+                if path == "/api/history/favorite":
+                    updated = store.set_favorite(int(body.get("id")), bool(body.get("favorite", True)))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "updated": updated})
+                    return
+                if path == "/api/history/tag":
+                    updated = store.update_tags(int(body.get("id")), body.get("tags") or "", notes=body.get("notes"))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "updated": updated})
+                    return
+                if path == "/api/image/upscale":
+                    img_name = str(body.get("image") or "").strip()
+                    if not img_name:
+                        raise ValueError("Provide an input image filename in ComfyUI.")
+                    up_model = (str(body.get("upscale_model") or "").strip() or None)
+                    scale_by = float(body.get("scale_by") or 2.0)
+                    post_scale = float(body.get("post_scale") or 1.0)
+                    method = str(body.get("method") or "lanczos")
+                    relay_vram = bool(body.get("relay_vram", False))
+                    allow_low = bool(body.get("allow_low_memory", False))
+
+                    def run_up(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                        update({"percent": 15.0, "message": f"Upscaling {img_name}..."})
+                        res = community.run_upscale(
+                            img_name,
+                            upscale_model=up_model,
+                            scale_by=scale_by,
+                            post_scale=post_scale,
+                            method=method,
+                            relay_vram=relay_vram,
+                            allow_low_memory=allow_low,
+                            history=store,
+                        )
+                        update({"percent": 100.0, "message": "Upscale complete."})
+                        return {"images": [{"index": 1, "seed": 0, "files": res["files"], "seconds": res["seconds"]}], "upscale": res}
+
+                    job = jobs.start("upscale", f"Upscale: {img_name}", run_up)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job})
+                    return
                 if path == "/api/workflow/inspect":
                     raw_wf = body.get("workflow")
                     graph = workflows.validate_api_workflow(json.loads(raw_wf) if isinstance(raw_wf, str) else raw_wf)
@@ -564,6 +686,34 @@ def make_handler(
                     chain = bool(body.get("chain", False))
                     make_video = bool(body.get("make_video", False))
                     fps = int(body.get("fps") or 8)
+                    style_preset = (str(body.get("preset") or "").strip() or None)
+                    quality_preset = (str(body.get("quality") or "").strip() or None)
+                    negative_val = str(body.get("negative") or "")
+                    steps_val = int(body.get("steps") or 20)
+                    cfg_val = float(body.get("cfg") or 6.0)
+                    sampler_val = str(body.get("sampler") or "euler")
+                    scheduler_val = str(body.get("scheduler") or "normal")
+                    tiled_val = bool(body.get("tiled_vae", False))
+                    if style_preset or quality_preset:
+                        styled = [
+                            presets.apply_preset(
+                                p, negative_val,
+                                style=style_preset, quality=quality_preset,
+                                steps=int(body["steps"]) if body.get("steps") else None,
+                                cfg=float(body["cfg"]) if body.get("cfg") else None,
+                                sampler=str(body["sampler"]) if body.get("sampler") else None,
+                                scheduler=str(body["scheduler"]) if body.get("scheduler") else None,
+                                tiled_vae=bool(body["tiled_vae"]) if "tiled_vae" in body else None,
+                            )
+                            for p in prompts
+                        ]
+                        prompts = [s["prompt"] for s in styled]
+                        negative_val = styled[0]["negative"]
+                        steps_val = styled[0]["steps"]
+                        cfg_val = styled[0]["cfg"]
+                        sampler_val = styled[0]["sampler"]
+                        scheduler_val = styled[0]["scheduler"]
+                        tiled_val = styled[0]["tiled_vae"]
 
                     def run_img(update: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
                         frame_num = [1]
@@ -584,10 +734,10 @@ def make_handler(
                             resolved_ckpt, prompts,
                             count=count, seed=int(body.get("seed", 42)), seed_step=int(body.get("seed_step", 1)),
                             width=int(body.get("width") or 512), height=int(body.get("height") or 512),
-                            negative=str(body.get("negative") or ""), steps=int(body.get("steps") or 20),
-                            cfg=float(body.get("cfg") or 6.0), sampler=str(body.get("sampler") or "euler"),
-                            scheduler=str(body.get("scheduler") or "normal"), batch_size=int(body.get("batch_size") or 1),
-                            tiled_vae=bool(body.get("tiled_vae", False)),
+                            negative=negative_val, steps=steps_val,
+                            cfg=cfg_val, sampler=sampler_val,
+                            scheduler=scheduler_val, batch_size=int(body.get("batch_size") or 1),
+                            tiled_vae=tiled_val,
                             init_image=(str(body.get("init_image") or "").strip() or None),
                             denoise=float(body.get("denoise") or 0.55),
                             chain=chain,
@@ -595,6 +745,12 @@ def make_handler(
                             anchor_first=bool(body.get("anchor_first", False)),
                             anchor_interval=int(body.get("anchor_interval") or 3),
                             loras=body.get("loras") or [],
+                            controlnet=(str(body.get("controlnet") or "").strip() or None),
+                            control_image=(str(body.get("control_image") or "").strip() or None),
+                            control_strength=float(body.get("control_strength") or 0.8),
+                            mask_image=(str(body.get("mask_image") or "").strip() or None),
+                            mask_channel=str(body.get("mask_channel") or "red"),
+                            grow_mask_by=int(body.get("grow_mask_by") or 6),
                             allow_low_memory=bool(body.get("allow_low_memory", False)),
                             free_vram_between=bool(body.get("free_vram", True)),
                             relay_vram=bool(body.get("relay_vram", False)),
@@ -784,6 +940,14 @@ def validate_ui() -> int:
             packs = json.loads(resp.read().decode("utf-8"))
             if not packs.get("ok") or "sd15-base" not in packs.get("packs", {}):
                 raise RuntimeError("Web Studio /api/packs failed self-check.")
+        with urlopen(base + "/api/presets", timeout=5) as resp:
+            pre = json.loads(resp.read().decode("utf-8"))
+            if not pre.get("ok") or not pre.get("styles"):
+                raise RuntimeError("Web Studio /api/presets failed self-check.")
+        with urlopen(base + "/api/config", timeout=5) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+            if not cfg.get("ok") or "settings" not in cfg:
+                raise RuntimeError("Web Studio /api/config failed self-check.")
         print("Web Studio initialized and validated successfully.")
         return 0
     finally:
@@ -903,6 +1067,7 @@ HTML_TEMPLATE = """<!doctype html>
   <button data-tab="video" data-i18n="tab_video" onclick="openTab('video', this)">5. Vídeo</button>
   <button data-tab="workflows" data-i18n="tab_workflows" onclick="openTab('workflows', this)">6. Workflows &amp; Ferramentas</button>
   <button data-tab="history" data-i18n="tab_history" onclick="openTab('history', this)">7. Histórico &amp; Fila</button>
+  <button data-tab="config" data-i18n="tab_config" onclick="openTab('config', this)">8. Config &amp; Perfil</button>
 </nav>
 
 <main>
@@ -951,10 +1116,13 @@ HTML_TEMPLATE = """<!doctype html>
           </div>
         </div>
         <div id="chatBox" class="chat-box"><span class="muted">Converse localmente com privacidade total em loopback.</span></div>
+        <div id="chatMeta" class="muted" style="font-size:12px;margin:4px 0"></div>
         <div class="row">
-          <input id="chatInput" placeholder="Digite sua mensagem..." onkeydown="if(event.key==='Enter')sendChat()">
-          <button class="btn" style="flex:0 0 auto" onclick="sendChat()">Enviar</button>
-          <button class="btn sec" style="flex:0 0 auto" onclick="clearChat()">Limpar</button>
+          <input id="chatInput" placeholder="Digite sua mensagem... (Enter ou Ctrl+Enter)" onkeydown="if(event.key==='Enter' && !event.shiftKey)sendChat()">
+          <button class="btn" id="chatSendBtn" style="flex:0 0 auto" onclick="sendChat()">Enviar</button>
+          <button class="btn danger sm" id="chatStopBtn" style="flex:0 0 auto;display:none" onclick="stopChat()">■ Parar</button>
+          <button class="btn sec sm" style="flex:0 0 auto" onclick="exportChatMd()">Exportar .md</button>
+          <button class="btn sec sm" style="flex:0 0 auto" onclick="clearChat()">Limpar</button>
         </div>
         <label class="check"><input type="checkbox" id="chatRelay" checked> <span data-i18n="chk_relay_llm">Modo Revezamento: liberar VRAM do ComfyUI antes do chat</span></label>
       </div>
@@ -1032,6 +1200,10 @@ HTML_TEMPLATE = """<!doctype html>
           <div><label>LoRA opcional</label><select id="imgLora"><option value="">(nenhum / none)</option></select></div>
           <div style="max-width:95px"><label>Força LoRA</label><input id="imgLoraStr" type="number" step="0.05" value="0.8"></div>
         </div>
+        <div class="row">
+          <div><label data-i18n="lbl_preset">Preset Criativo (v1.0)</label><select id="imgPreset" onchange="applySelectedPreset()"><option value="">(personalizado / custom)</option></select></div>
+          <div><label data-i18n="lbl_quality">Qualidade / Velocidade</label><select id="imgQuality" onchange="applySelectedPreset()"><option value="">(manual)</option></select></div>
+        </div>
         <label data-i18n="lbl_img_prompt">Prompt (para storyboard contínuo, coloque 1 prompt por linha)</label>
         <div class="row" style="align-items:stretch">
           <textarea id="imgPrompt" placeholder="A red origami boat floating in a puddle, watercolour illustration"></textarea>
@@ -1094,6 +1266,37 @@ HTML_TEMPLATE = """<!doctype html>
             <div><label>Guidance</label><input id="fluxGuid" type="number" step="0.5" value="3.5"></div>
           </div>
           <button class="btn sm" style="margin-top:8px" onclick="generateFlux()">Gerar com Flux</button>
+        </details>
+
+        <details>
+          <summary>ControlNet &amp; Inpainting (Máscara)</summary>
+          <div class="row" style="margin-top:8px">
+            <div><label>ControlNet (.safetensors)</label><select id="imgCtrlNet"><option value="">(desativado / off)</option></select></div>
+            <div style="max-width:110px"><label>Força CN</label><input id="imgCtrlStr" type="number" step="0.05" min="0" max="2" value="0.8"></div>
+          </div>
+          <div class="row">
+            <div><label>Imagem guia ControlNet</label><input id="imgCtrlImg" placeholder="ComfyUI input/ file"></div>
+            <div><label>Upload guia</label><input type="file" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'imgCtrlImg')"></div>
+          </div>
+          <div class="row">
+            <div><label>Máscara Inpainting (requer Init)</label><input id="imgMask" placeholder="mask.png em ComfyUI input/"></div>
+            <div style="max-width:110px"><label>Canal</label><select id="imgMaskCh"><option value="red">red (B&amp;W)</option><option value="alpha">alpha</option></select></div>
+            <div><label>Upload máscara</label><input type="file" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'imgMask')"></div>
+          </div>
+        </details>
+
+        <details>
+          <summary>Upscale 2x / 4x (Modelo ESRGAN ou Lanczos)</summary>
+          <div class="row" style="margin-top:8px">
+            <div><label>Imagem no ComfyUI input/</label><input id="upImg" placeholder="ComfyUI input/ file"></div>
+            <div><label>Upload imagem</label><input type="file" accept="image/png,image/jpeg,image/webp" onchange="uploadLocalRef(this, 'upImg')"></div>
+          </div>
+          <div class="row">
+            <div><label>Modelo Upscaler (opcional)</label><select id="upModel"><option value="">(sem modelo — Lanczos)</option></select></div>
+            <div style="max-width:100px"><label>Escala</label><input id="upScale" type="number" step="0.5" min="0.5" max="8" value="2.0"></div>
+            <div style="max-width:120px"><label>Método</label><select id="upMethod"><option value="lanczos">lanczos</option><option value="bicubic">bicubic</option></select></div>
+          </div>
+          <button class="btn sm" style="margin-top:8px" onclick="runUpscaleUi()">Ampliar Imagem (Upscale)</button>
         </details>
       </div>
 
@@ -1232,9 +1435,12 @@ HTML_TEMPLATE = """<!doctype html>
     <div class="card">
       <h2 data-i18n="hist_title">Histórico Persistente (SQLite Local) &amp; Comparação</h2>
       <div class="row">
-        <input id="histQuery" placeholder="Filtrar por prompt ou modelo...">
-        <select id="histKind" style="max-width:150px"><option value="">Todos</option><option value="image">image</option><option value="flux">flux</option><option value="video">video</option><option value="workflow">workflow</option></select>
+        <input id="histQuery" placeholder="Filtrar por prompt, modelo ou tag...">
+        <select id="histKind" style="max-width:150px"><option value="">Todos</option><option value="image">image</option><option value="flux">flux</option><option value="video">video</option><option value="workflow">workflow</option><option value="upscale">upscale</option></select>
+        <label class="check" style="margin:0;flex:0 0 auto"><input type="checkbox" id="histFavOnly" onchange="loadHistory()"> ★ Favoritos</label>
         <button class="btn sec sm" style="flex:0 0 auto" onclick="loadHistory()">Buscar</button>
+        <button class="btn sec sm" style="flex:0 0 auto" onclick="exportHistory('json')">Export JSON</button>
+        <button class="btn sec sm" style="flex:0 0 auto" onclick="exportHistory('csv')">Export CSV</button>
       </div>
       <div id="compareBox" class="grid2" style="margin-top:10px;display:none"></div>
       <div id="histList" style="margin-top:10px" class="muted">Carregando histórico...</div>
@@ -1244,6 +1450,34 @@ HTML_TEMPLATE = """<!doctype html>
       <div id="jobsList" class="muted">Nenhuma tarefa registrada ainda.</div>
     </div>
   </section>
+
+  <!-- TAB 8: PERSISTENT CONFIG & PROFILE -->
+  <section id="tab-config" class="tab">
+    <div class="card">
+      <h2 data-i18n="cfg_title">Configurações Persistentes &amp; Perfil Local (v1.0)</h2>
+      <p class="muted">Salvas fora do repositório em <code id="cfgPath">-</code>. Chaves e tokens (como <code>HF_TOKEN</code>) nunca são gravados neste arquivo.</p>
+      <div class="grid2">
+        <div>
+          <label>ComfyUI URL (loopback)</label><input id="cfgComfyUrl">
+          <label>Ollama URL (loopback)</label><input id="cfgOllamaUrl">
+          <label>OpenAI-compatible / llama-server URL</label><input id="cfgOpenaiUrl">
+          <label>Pasta externa de modelos (models_dir)</label><input id="cfgModelsDir" placeholder="/caminho/externo/modelos">
+        </div>
+        <div>
+          <label>Idioma padrão</label><select id="cfgLang"><option value="pt-BR">Português (pt-BR)</option><option value="en">English (en)</option></select>
+          <label>Backend LLM padrão</label><select id="cfgLlmBackend"><option value="auto">auto</option><option value="ollama">ollama</option><option value="openai">openai</option></select>
+          <label>Qualidade padrão</label><select id="cfgQuality"><option value="fast-draft">fast-draft</option><option value="balanced">balanced</option><option value="high-detail">high-detail</option></select>
+          <label>Porta do Web Studio</label><input id="cfgWebPort" type="number" min="1024" max="65535" value="8765">
+          <label class="check"><input type="checkbox" id="cfgRelayVram" checked> Ativar VRAM Relay por padrão</label>
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" onclick="saveConfigUi()">Salvar Configurações</button>
+        <button class="btn danger sm" style="flex:0 0 auto" onclick="resetConfigUi()">Restaurar Padrões</button>
+      </div>
+      <div id="cfgMsg" style="margin-top:8px"></div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -1251,6 +1485,8 @@ const TOKEN = "__COMMUNITY_TOKEN__";
 let lang = "pt";
 let lastHardware = null;
 let chatHistory = [];
+let chatAbort = null;
+let presetCatalog = {styles: [], qualities: []};
 let compareSlots = [];
 let histCache = {};
 
@@ -1258,7 +1494,7 @@ const I18N = {
   pt: {
     btn_stop: "■ Parar ComfyUI", btn_refresh: "↻ Atualizar",
     tab_dash: "1. Painel & GPU", tab_chat: "2. Chat & Prompt IA", tab_models: "3. Modelos (API)",
-    tab_images: "4. Imagens & Flux", tab_video: "5. Vídeo", tab_workflows: "6. Workflows & Ferramentas", tab_history: "7. Histórico & Fila",
+    tab_images: "4. Imagens & Flux", tab_video: "5. Vídeo", tab_workflows: "6. Workflows & Ferramentas", tab_history: "7. Histórico & Fila", tab_config: "8. Config & Perfil",
     hw_title: "Hardware & Otimização Multi-GPU", lbl_comfy_flags: "Flags recomendadas para iniciar o ComfyUI",
     lbl_ollama_env: "Variáveis recomendadas para o Ollama", btn_apply_hw: "Aplicar perfil da minha GPU nas abas",
     svc_title: "Serviços Locais & Revezamento de VRAM", btn_free_cache: "Limpar cache ComfyUI", btn_unload: "Descarregar ComfyUI", btn_unload_llm: "Descarregar Ollama VRAM",
@@ -1267,15 +1503,17 @@ const I18N = {
     hf_title: "Hugging Face Hub API — Buscar & Baixar Pesos", btn_search_hf: "Buscar HF",
     packs_title: "Pacotes Curados Verificados (SHA-256 + Revisão Fixada)",
     img_title: "Estúdio de Imagens, Contínuo & LoRAs", btn_gen_img: "Gerar Imagens", btn_copy_cli: "Copiar CLI",
+    lbl_preset: "Preset Criativo (v1.0)", lbl_quality: "Qualidade / Velocidade",
     gallery_title: "Galeria & Progresso ao Vivo (WebSocket)", vid_title: "Estúdio de Vídeo Local (Multi-Backend)",
     btn_preflight: "1. Verificar Nós & Pesos", btn_gen_vid: "2. Gerar Vídeo",
     wf_title: "Importador de Workflows ComfyUI (API JSON)", pipe_title: "Pipeline 1-Clique: Ideia → Storyboard → Vídeo MP4",
     hist_title: "Histórico Persistente (SQLite Local) & Comparação", jobs_title: "Fila de Tarefas em Segundo Plano",
+    cfg_title: "Configurações Persistentes & Perfil Local (v1.0)",
   },
   en: {
     btn_stop: "■ Stop ComfyUI", btn_refresh: "↻ Refresh",
     tab_dash: "1. Dashboard & GPU", tab_chat: "2. Chat & Prompt AI", tab_models: "3. Models (API)",
-    tab_images: "4. Images & Flux", tab_video: "5. Video", tab_workflows: "6. Workflows & Tools", tab_history: "7. History & Queue",
+    tab_images: "4. Images & Flux", tab_video: "5. Video", tab_workflows: "6. Workflows & Tools", tab_history: "7. History & Queue", tab_config: "8. Config & Profile",
     hw_title: "Hardware & Multi-GPU Optimization", lbl_comfy_flags: "Recommended ComfyUI launch flags",
     lbl_ollama_env: "Recommended Ollama environment variables", btn_apply_hw: "Apply my GPU profile to forms",
     svc_title: "Local Services & VRAM Relay", btn_free_cache: "Clear ComfyUI Cache", btn_unload: "Unload ComfyUI", btn_unload_llm: "Unload Ollama VRAM",
@@ -1284,10 +1522,12 @@ const I18N = {
     hf_title: "Hugging Face Hub API — Search & Verified Download", btn_search_hf: "Search HF",
     packs_title: "Curated Verified Model Packs (SHA-256 + Pinned Revision)",
     img_title: "Image Studio, Continuous & LoRAs", btn_gen_img: "Generate Images", btn_copy_cli: "Copy CLI",
+    lbl_preset: "Creative Preset (v1.0)", lbl_quality: "Quality / Speed",
     gallery_title: "Gallery & Live Progress (WebSocket)", vid_title: "Local Video Studio (Multi-Backend)",
     btn_preflight: "1. Preflight Check", btn_gen_vid: "2. Generate Video",
     wf_title: "ComfyUI API Workflow Importer (JSON)", pipe_title: "1-Click Pipeline: Idea → Storyboard → MP4 Video",
     hist_title: "Persistent Local History (SQLite) & Compare", jobs_title: "Background Job Queue",
+    cfg_title: "Persistent Local Settings & Profile (v1.0)",
   }
 };
 
@@ -1306,6 +1546,7 @@ function openTab(id, btn) {
   if (btn) btn.classList.add("active");
   else document.querySelector(`nav button[data-tab="${id}"]`)?.classList.add("active");
   if (id === "history") loadHistory();
+  if (id === "config") loadConfigUi();
 }
 
 function toggleLang() {
@@ -1362,9 +1603,11 @@ async function refreshAll() {
     const gpuLine = gpu
       ? `<b>${esc(gpu.name)}</b> · ${esc(gpu.vendor)}/${esc(gpu.backend)} · ${gpu.vram_total_mib} MiB VRAM` + (gpu.vram_free_mib != null ? ` (${gpu.vram_free_mib} MiB free)` : "")
       : "<b>CPU-only</b>";
+    const disk = h.disk;
+    const diskLine = disk ? `<p>Disco (${esc(disk.probe_path)}): <b>${disk.free_gib} GiB</b> livres / ${disk.total_gib} GiB ${disk.fits_disk ? '<span class="badge b-ok">OK</span>' : '<span class="badge b-warn">Pouco espaço</span>'}</p>` : "";
     document.getElementById("hwSummary").innerHTML =
       `<p><span class="badge b-info">${esc(hw.tier)}</span> ${esc(lang === "pt" ? hw.label_pt : hw.label_en)}</p>` +
-      `<p>${gpuLine} · RAM: ${(hw.ram_total_mib/1024).toFixed(1)} GiB</p>`;
+      `<p>${gpuLine} · RAM: ${(hw.ram_total_mib/1024).toFixed(1)} GiB</p>${diskLine}`;
     document.getElementById("comfyFlags").textContent = "python main.py " + (hw.comfyui_args || []).join(" ");
     document.getElementById("ollamaEnv").textContent = Object.entries(hw.ollama_env || {}).map(([k,v]) => `${k}=${v}`).join("\\n");
     document.getElementById("hwWarnings").innerHTML = (hw.warnings || []).map(w => `<p class="badge b-warn" style="display:block;margin:6px 0;white-space:normal">${esc(w)}</p>`).join("");
@@ -1377,9 +1620,11 @@ async function refreshAll() {
     document.getElementById("svcList").innerHTML = `<table><tr><th>Service</th><th>Loopback</th><th>Status</th></tr>${svcs}</table>`;
   }
   loadComfyModels();
+  loadPresets();
   loadLlmModels();
   loadOllama();
   loadPacks();
+  loadConfigUi();
   refreshJobs();
 }
 
@@ -1414,23 +1659,77 @@ function renderChat() {
     : `<span class="muted">Converse localmente com privacidade total em loopback.</span>`;
   box.scrollTop = box.scrollHeight;
 }
-function clearChat() { chatHistory = []; renderChat(); }
+function clearChat() { chatHistory = []; document.getElementById("chatMeta").textContent = ""; renderChat(); }
+function stopChat() { if (chatAbort) { chatAbort.abort(); chatAbort = null; } }
+function exportChatMd() {
+  if (!chatHistory.length) return alert("Chat vazio.");
+  const md = chatHistory.map(m => `### ${m.role.toUpperCase()}\n\n${m.content}\n`).join("\n");
+  const blob = new Blob([md], {type: "text/markdown;charset=utf-8"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "ia-local-chat.md";
+  a.click();
+}
 async function sendChat() {
   const inp = document.getElementById("chatInput");
   const text = inp.value.trim();
   if (!text) return;
   inp.value = "";
   chatHistory.push({role: "user", content: text});
+  const replyMsg = {role: "assistant", content: ""};
+  chatHistory.push(replyMsg);
   renderChat();
-  const res = await apiPost("/api/llm/chat", {
-    messages: chatHistory,
-    model: document.getElementById("llmModel").value || null,
-    backend: document.getElementById("llmBackend").value,
-    relay_vram: document.getElementById("chatRelay").checked,
-  });
-  if (!res.ok) { chatHistory.push({role: "assistant", content: "Error: " + res.error}); }
-  else { chatHistory.push({role: "assistant", content: res.reply.content}); }
-  renderChat();
+  chatAbort = new AbortController();
+  document.getElementById("chatStopBtn").style.display = "inline-block";
+  document.getElementById("chatMeta").textContent = "Streaming...";
+  try {
+    const resp = await fetch("/api/llm/chat/stream", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Community-Token": TOKEN},
+      body: JSON.stringify({
+        messages: chatHistory.slice(0, -1),
+        model: document.getElementById("llmModel").value || null,
+        backend: document.getElementById("llmBackend").value,
+        relay_vram: document.getElementById("chatRelay").checked,
+      }),
+      signal: chatAbort.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      const err = await resp.json().catch(() => ({error: "HTTP " + resp.status}));
+      replyMsg.content = "Error: " + (err.error || resp.statusText);
+      renderChat();
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const parts = buf.split("\\n\\n");
+      buf = parts.pop() || "";
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith("data:")) continue;
+        try {
+          const evt = JSON.parse(line.slice(5).trim());
+          if (evt.error) { replyMsg.content += "\\n[Error: " + evt.error + "]"; }
+          else if (evt.delta) { replyMsg.content += evt.delta; }
+          if (evt.done && evt.elapsed_seconds != null) {
+            document.getElementById("chatMeta").textContent = `${evt.backend}/${evt.model} · ${evt.eval_count || 0} tok · ${evt.elapsed_seconds}s (${evt.tokens_per_sec || 0} tok/s)`;
+          }
+          renderChat();
+        } catch (_) {}
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") document.getElementById("chatMeta").textContent = "Interrompido.";
+    else { replyMsg.content = "Error: " + e.message; renderChat(); }
+  } finally {
+    chatAbort = null;
+    document.getElementById("chatStopBtn").style.display = "none";
+  }
 }
 
 async function runEnhanceWorkbench() {
@@ -1475,10 +1774,44 @@ async function loadComfyModels() {
   const res = await apiGet("/api/comfyui/models");
   const ckpts = res.models?.checkpoints || [];
   const loras = res.models?.loras || [];
+  const cns = res.models?.controlnet || [];
+  const ups = res.models?.upscale_models || [];
   document.getElementById("imgCkpt").innerHTML = ckpts.length
     ? ckpts.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")
     : `<option value="v1-5-pruned-emaonly-fp16.safetensors">v1-5-pruned-emaonly-fp16.safetensors (offline)</option>`;
   document.getElementById("imgLora").innerHTML = `<option value="">(nenhum / none)</option>` + loras.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
+  document.getElementById("imgCtrlNet").innerHTML = `<option value="">(desativado / off)</option>` + cns.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  document.getElementById("upModel").innerHTML = `<option value="">(sem modelo — Lanczos)</option>` + ups.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join("");
+}
+
+async function loadPresets() {
+  const res = await apiGet("/api/presets");
+  if (!res.ok) return;
+  presetCatalog = {styles: res.styles || [], qualities: res.qualities || []};
+  document.getElementById("imgPreset").innerHTML = `<option value="">(personalizado / custom)</option>` +
+    presetCatalog.styles.map(p => `<option value="${esc(p.id)}">${esc(lang === "pt" ? p.name_pt : p.name_en)}</option>`).join("");
+  document.getElementById("imgQuality").innerHTML = `<option value="">(manual)</option>` +
+    presetCatalog.qualities.map(q => `<option value="${esc(q.id)}">${esc(lang === "pt" ? q.name_pt : q.name_en)}</option>`).join("");
+}
+
+function applySelectedPreset() {
+  const sid = document.getElementById("imgPreset").value;
+  const qid = document.getElementById("imgQuality").value;
+  const s = presetCatalog.styles.find(x => x.id === sid);
+  const q = presetCatalog.qualities.find(x => x.id === qid);
+  if (s) {
+    document.getElementById("imgSteps").value = s.steps;
+    document.getElementById("imgCfg").value = s.cfg;
+    document.getElementById("imgSampler").value = s.sampler;
+    document.getElementById("imgSched").value = s.scheduler;
+  }
+  if (q) {
+    document.getElementById("imgSteps").value = q.steps;
+    document.getElementById("imgCfg").value = q.cfg;
+    document.getElementById("imgSampler").value = q.sampler;
+    document.getElementById("imgSched").value = q.scheduler;
+    if (q.tiled_vae) document.getElementById("imgTiled").checked = true;
+  }
 }
 
 async function loadOllama() {
@@ -1610,6 +1943,8 @@ async function generateImages() {
     checkpoint: document.getElementById("imgCkpt").value,
     prompt: document.getElementById("imgPrompt").value,
     negative: document.getElementById("imgNeg").value,
+    preset: document.getElementById("imgPreset").value || null,
+    quality: document.getElementById("imgQuality").value || null,
     width: Number(document.getElementById("imgW").value), height: Number(document.getElementById("imgH").value),
     steps: Number(document.getElementById("imgSteps").value), cfg: Number(document.getElementById("imgCfg").value),
     count: Number(document.getElementById("imgCount").value), seed: Number(document.getElementById("imgSeed").value),
@@ -1617,12 +1952,32 @@ async function generateImages() {
     sampler: document.getElementById("imgSampler").value, scheduler: document.getElementById("imgSched").value,
     init_image: document.getElementById("imgInit").value.trim() || null,
     loras: lora ? [{name: lora, strength_model: Number(document.getElementById("imgLoraStr").value), strength_clip: Number(document.getElementById("imgLoraStr").value)}] : [],
+    controlnet: document.getElementById("imgCtrlNet").value || null,
+    control_image: document.getElementById("imgCtrlImg").value.trim() || null,
+    control_strength: Number(document.getElementById("imgCtrlStr").value || 0.8),
+    mask_image: document.getElementById("imgMask").value.trim() || null,
+    mask_channel: document.getElementById("imgMaskCh").value || "red",
     chain: document.getElementById("imgChain").checked, anchor_first: document.getElementById("imgAnchorFirst").checked,
     tiled_vae: document.getElementById("imgTiled").checked, free_vram: document.getElementById("imgFree").checked,
     relay_vram: document.getElementById("imgRelay").checked, make_video: document.getElementById("imgVideo").checked,
     allow_low_memory: document.getElementById("imgLowMem").checked,
   };
   const res = await apiPost("/api/image/generate", payload);
+  if (!res.ok) return alert(res.error);
+  document.getElementById("imgProgWrap").style.display = "block";
+  watchJob(res.job.id, job => renderImageResult(job));
+}
+async function runUpscaleUi() {
+  const image = document.getElementById("upImg").value.trim();
+  if (!image) return alert("Informe ou envie uma imagem primeiro.");
+  const res = await apiPost("/api/image/upscale", {
+    image,
+    upscale_model: document.getElementById("upModel").value || null,
+    scale_by: Number(document.getElementById("upScale").value || 2.0),
+    method: document.getElementById("upMethod").value || "lanczos",
+    relay_vram: document.getElementById("imgRelay").checked,
+    allow_low_memory: document.getElementById("imgLowMem").checked,
+  });
   if (!res.ok) return alert(res.error);
   document.getElementById("imgProgWrap").style.display = "block";
   watchJob(res.job.id, job => renderImageResult(job));
@@ -1795,18 +2150,69 @@ async function mergePdfUi() {
 async function loadHistory() {
   const q = document.getElementById("histQuery").value.trim();
   const kind = document.getElementById("histKind").value;
-  const res = await apiGet(`/api/history?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&limit=40`);
+  const fav = document.getElementById("histFavOnly")?.checked ? "1" : "0";
+  const res = await apiGet(`/api/history?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&favorites=${fav}&limit=50`);
   const entries = res.entries || [];
   histCache = {};
   if (!entries.length) { document.getElementById("histList").innerHTML = `<span class="muted">No saved generations yet.</span>`; return; }
   const rows = entries.map(e => {
     histCache[e.id] = e;
-    return `<tr><td>#${e.id}</td><td><span class="badge b-info">${esc(e.kind)}</span></td><td>${esc(e.prompt.slice(0, 70))}</td><td>${esc(e.model)} · seed ${e.seed ?? "-"}</td><td>
+    const star = e.favorite ? "★" : "☆";
+    return `<tr><td><button class="btn sec sm" onclick="toggleFav(${e.id}, ${!e.favorite})">${star}</button> #${e.id}</td><td><span class="badge b-info">${esc(e.kind)}</span></td><td>${esc(e.prompt.slice(0, 70))}</td><td>${esc(e.model)} · seed ${e.seed ?? "-"}</td><td>
       <button class="btn sec sm" onclick="cloneHist(${e.id})">Clonar</button>
       <button class="btn sec sm" onclick="addCompare(${e.id})">Comparar</button>
       <button class="btn danger sm" onclick="delHist(${e.id})">×</button></td></tr>`;
   }).join("");
   document.getElementById("histList").innerHTML = `<table><tr><th>ID</th><th>Tipo</th><th>Prompt</th><th>Modelo</th><th>Ações</th></tr>${rows}</table>`;
+}
+async function toggleFav(id, favorite) {
+  await apiPost("/api/history/favorite", {id, favorite});
+  loadHistory();
+}
+function exportHistory(fmt) {
+  const kind = document.getElementById("histKind").value;
+  const fav = document.getElementById("histFavOnly")?.checked ? "1" : "0";
+  window.open(`/api/history/export?format=${encodeURIComponent(fmt)}&kind=${encodeURIComponent(kind)}&favorites=${fav}`, "_blank");
+}
+async function loadConfigUi() {
+  const res = await apiGet("/api/config");
+  if (!res.ok) return;
+  const s = res.settings || {};
+  document.getElementById("cfgPath").textContent = res.path || "-";
+  document.getElementById("cfgComfyUrl").value = s.comfyui_url || "";
+  document.getElementById("cfgOllamaUrl").value = s.ollama_url || "";
+  document.getElementById("cfgOpenaiUrl").value = s.openai_url || "";
+  document.getElementById("cfgModelsDir").value = s.models_dir || "";
+  document.getElementById("cfgLang").value = s.language || "pt-BR";
+  document.getElementById("cfgLlmBackend").value = s.default_llm_backend || "auto";
+  document.getElementById("cfgQuality").value = s.default_quality || "balanced";
+  document.getElementById("cfgWebPort").value = s.web_port || 8765;
+  document.getElementById("cfgRelayVram").checked = Boolean(s.relay_vram);
+}
+async function saveConfigUi() {
+  const payload = {
+    settings: {
+      comfyui_url: document.getElementById("cfgComfyUrl").value.trim(),
+      ollama_url: document.getElementById("cfgOllamaUrl").value.trim(),
+      openai_url: document.getElementById("cfgOpenaiUrl").value.trim(),
+      models_dir: document.getElementById("cfgModelsDir").value.trim(),
+      language: document.getElementById("cfgLang").value,
+      default_llm_backend: document.getElementById("cfgLlmBackend").value,
+      default_quality: document.getElementById("cfgQuality").value,
+      web_port: Number(document.getElementById("cfgWebPort").value || 8765),
+      relay_vram: document.getElementById("cfgRelayVram").checked,
+    }
+  };
+  const res = await apiPost("/api/config", payload);
+  document.getElementById("cfgMsg").innerHTML = res.ok
+    ? `<span class="badge b-ok">Configurações salvas em ${esc(res.path)}</span>`
+    : `<span class="badge b-err">${esc(res.error)}</span>`;
+  if (res.ok) refreshAll();
+}
+async function resetConfigUi() {
+  if (!confirm("Restaurar todas as configurações padrão?")) return;
+  const res = await apiPost("/api/config", {reset: true});
+  if (res.ok) { loadConfigUi(); refreshAll(); }
 }
 function cloneHist(id) {
   const e = histCache[id];

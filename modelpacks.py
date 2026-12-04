@@ -24,12 +24,12 @@ RESERVE = 2 * 1024**3
 RANGE_BYTES = 32 * 1024**2
 RANGE_WORKERS = 4
 RESUME_MIN_BYTES = 128 * 1024**2
-ALLOWED_CATEGORIES = {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"}
+ALLOWED_CATEGORIES = {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras", "controlnet", "upscale_models"}
 
 
 def hf_auth_headers() -> dict[str, str]:
     token = os.environ.get("HF_TOKEN", "").strip()
-    headers = {"User-Agent": "ia-local-community/0.2"}
+    headers = {"User-Agent": "ia-local-community/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers

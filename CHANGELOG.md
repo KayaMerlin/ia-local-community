@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.0
+
+- **Persistent External Configuration (`config_store.py` & `community.py config`):** atomic external `config.json` with deterministic precedence (`CLI > env > config.json > defaults`), strict loopback URL validation, secret-key write refusal, export/import, and **Tab 8 (Config & Profile)** in Web Studio.
+- **Live Streaming Chat (`llm_client.stream_chat`, `/api/llm/chat/stream`, `chat --stream`):** real-time Ollama NDJSON and OpenAI-compatible SSE streaming with `--backend auto`, live `tokens/s` telemetry, Stop button (`AbortController`), and `.md` chat export.
+- **Curated Creative & Quality Presets (`presets.py` & `community.py presets`):** 8 style presets (`cinematic`, `photoreal`, `anime`, `concept-art`, `product-studio`, `isometric-3d`, `noir-documentary`, `watercolor`) + 3 quality tiers (`fast-draft`, `balanced`, `high-detail`) usable via CLI and 1-click Web Studio selectors.
+- **Native ControlNet, Inpainting & Upscaling (`community.py`, `modelpacks.json`, `model_registry.py`):**
+  - `ControlNetLoader` + `ControlNetApplyAdvanced` (`--controlnet`, `--control-image`/`--upload-control`, `--control-strength`) + verified commit-pinned pack **`sd15-controlnet-canny`** (`control_v11p_sd15_canny_fp16.safetensors`, SHA-256 verified).
+  - `LoadImageMask` + `VAEEncodeForInpaint` (`--mask-image`/`--upload-mask`, `--mask-channel`, `--grow-mask-by`).
+  - `community.py upscale` + `/api/image/upscale` + `pipeline upscale-batch` (`UpscaleModelLoader` + `ImageUpscaleWithModel` or zero-download `ImageScaleBy` Lanczos).
+- **Narrated Storyboard Pipeline (`pipelines.py`):** optional `--narrate` TTS synthesis + automatic `ffmpeg` MP4 audio muxing inside `storyboard-to-video`.
+- **SQLite History v1.0 (`history_store.py`):** idempotent non-destructive schema migration adding favorites (`★`), tags, notes, and JSON/CSV export (`community.py history favorite|tag|export` and `/api/history/export`).
+- **Diagnostics, Disk Telemetry, Packaging & Stability (`community.py doctor --json`, `setup.py`, `docs/STABILITY.md`):** readiness score (`0–100`), free disk space monitoring, optional `pip install -e .` console scripts (`ia-local`, `ia-local-ui`), Windows HTTP 403 socket drain fix, and SemVer `1.x` stability contract.
+
 ## v0.3.0
 
 - **VRAM Relay Mode & Multi-Backend LLM (`llm_client.py`):** Ollama + OpenAI-compatible loopback server support (`IA_OPENAI_URL` for `llama-server`/LM Studio/vLLM), automatic Ollama ↔ ComfyUI VRAM handoff (`--relay-vram`), local Chat tab, and Prompt Enhancer (`enhance-prompt` / `✨ Melhorar`).

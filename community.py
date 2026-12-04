@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import subprocess
@@ -20,16 +22,18 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import uuid
 
 import comfy_ws
+import config_store
 import hardware
 import history_store
 import llm_client
 import model_registry
 import modelpacks
+import presets
 import tts_local
 import workflows
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.3.0"
+VERSION = "1.0.0"
 ENDPOINTS = {
     "ollama": ("IA_OLLAMA_URL", "http://127.0.0.1:11434", "/api/version"),
     "openai-llm": ("IA_OPENAI_URL", "http://127.0.0.1:8081", "/v1/models"),
@@ -38,6 +42,16 @@ ENDPOINTS = {
     "pdf": ("IA_PDF_URL", "http://127.0.0.1:8080", "/"),
     "voice-conversion": ("IA_VOICE_URL", "http://127.0.0.1:18888", "/"),
 }
+ENDPOINT_CONFIG_KEYS = {
+    "ollama": "ollama_url",
+    "openai-llm": "openai_url",
+    "images": "comfyui_url",
+    "automation": "n8n_url",
+    "pdf": "stirling_pdf_url",
+    "voice-conversion": "voice_conversion_url",
+}
+SAFE_UPSCALE_METHODS = {"lanczos", "bicubic", "bilinear", "area", "nearest-exact"}
+SAFE_MASK_CHANNELS = {"red", "alpha", "green", "blue"}
 MODEL_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*\Z")
 IMAGE_FILENAME_RE = re.compile(r"[\w.-]+\.(?:png|jpe?g|webp)\Z", re.IGNORECASE)
 SAFE_SAMPLERS = {
@@ -56,7 +70,12 @@ class NoRedirect(HTTPRedirectHandler):
 
 def endpoint(service: str) -> str:
     key, default, _ = ENDPOINTS[service]
-    url = os.environ.get(key, default).rstrip("/")
+    raw_env = os.environ.get(key, "").strip()
+    if raw_env:
+        url = raw_env.rstrip("/")
+    else:
+        cfg_key = ENDPOINT_CONFIG_KEYS.get(service)
+        url = str(config_store.get_setting(cfg_key, default=default) if cfg_key else default).rstrip("/")
     parsed = urlsplit(url)
     if (
         parsed.scheme != "http"
@@ -218,6 +237,14 @@ def image_graph(
     init_image: str | None = None,
     denoise: float = 1,
     loras: list[dict[str, Any] | str] | None = None,
+    controlnet: str | None = None,
+    control_image: str | None = None,
+    control_strength: float = 0.8,
+    control_start: float = 0.0,
+    control_end: float = 1.0,
+    mask_image: str | None = None,
+    mask_channel: str = "red",
+    grow_mask_by: int = 6,
     filename_prefix: str = "community",
 ) -> dict[str, Any]:
     if not checkpoint or any(c in checkpoint for c in "\\:\x00") or checkpoint.startswith("/") or ".." in PurePosixPath(checkpoint).parts or not checkpoint.endswith(".safetensors"):
@@ -251,6 +278,24 @@ def image_graph(
         raise ValueError("Denoise must be between 0.05 and 1.0.")
     if not re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", filename_prefix) or ".." in filename_prefix:
         raise ValueError("Invalid filename prefix.")
+    if (controlnet is None) != (control_image is None):
+        raise ValueError("ControlNet requires both controlnet model filename and control_image.")
+    if controlnet is not None:
+        if any(c in controlnet for c in "\\:\x00") or controlnet.startswith("/") or ".." in PurePosixPath(controlnet).parts or not controlnet.endswith(".safetensors"):
+            raise ValueError("Select a .safetensors ControlNet model by filename.")
+        _validate_reference_filename(control_image or "")
+        if not 0.0 <= float(control_strength) <= 2.0:
+            raise ValueError("ControlNet strength must be between 0.0 and 2.0.")
+        if not (0.0 <= float(control_start) < float(control_end) <= 1.0):
+            raise ValueError("ControlNet start/end percent must satisfy 0.0 <= start < end <= 1.0.")
+    if mask_image is not None:
+        if init_image is None:
+            raise ValueError("Inpainting with mask_image requires an init_image.")
+        _validate_reference_filename(mask_image)
+        if mask_channel not in SAFE_MASK_CHANNELS:
+            raise ValueError(f"Unsupported mask channel: {mask_channel}")
+        if not 0 <= int(grow_mask_by) <= 64:
+            raise ValueError("grow_mask_by must be between 0 and 64.")
 
     parsed_loras = _normalize_loras(loras)
     graph: dict[str, Any] = {
@@ -274,19 +319,48 @@ def image_graph(
     graph["2"] = _node("CLIPTextEncode", clip=clip_ref, text=prompt)
     graph["3"] = _node("CLIPTextEncode", clip=clip_ref, text=negative)
 
+    pos_ref: list[Any] = ["2", 0]
+    neg_ref: list[Any] = ["3", 0]
+    if controlnet is not None and control_image is not None:
+        graph["cn_loader"] = _node("ControlNetLoader", control_net_name=controlnet)
+        graph["cn_image"] = _node("LoadImage", image=control_image)
+        graph["cn_apply"] = _node(
+            "ControlNetApplyAdvanced",
+            positive=pos_ref,
+            negative=neg_ref,
+            control_net=["cn_loader", 0],
+            image=["cn_image", 0],
+            strength=float(control_strength),
+            start_percent=float(control_start),
+            end_percent=float(control_end),
+            vae=["1", 2],
+        )
+        pos_ref = ["cn_apply", 0]
+        neg_ref = ["cn_apply", 1]
+
     if init_image is not None:
         _validate_reference_filename(init_image)
         graph["8"] = _node("LoadImage", image=init_image)
         graph["9"] = _node("ImageScale", image=["8", 0], upscale_method="lanczos", width=w, height=h, crop="center")
-        graph["4"] = _node("VAEEncode", pixels=["9", 0], vae=["1", 2])
+        if mask_image is not None:
+            graph["mask_load"] = _node("LoadImageMask", image=mask_image, channel=mask_channel)
+            graph["4"] = _node(
+                "VAEEncodeForInpaint",
+                pixels=["9", 0],
+                vae=["1", 2],
+                mask=["mask_load", 0],
+                grow_mask_by=int(grow_mask_by),
+            )
+        else:
+            graph["4"] = _node("VAEEncode", pixels=["9", 0], vae=["1", 2])
     else:
         graph["4"] = _node("EmptyLatentImage", width=w, height=h, batch_size=batch_size)
 
     graph["5"] = _node(
         "KSampler",
         model=model_ref,
-        positive=["2", 0],
-        negative=["3", 0],
+        positive=pos_ref,
+        negative=neg_ref,
         latent_image=["4", 0],
         seed=seed,
         steps=steps,
@@ -311,6 +385,43 @@ def image_graph(
         graph["6"] = _node("VAEDecode", samples=["5", 0], vae=["1", 2])
 
     graph["7"] = _node("SaveImage", images=["6", 0], filename_prefix=filename_prefix)
+    return graph
+
+
+def upscale_graph(
+    image_name: str,
+    *,
+    upscale_model: str | None = None,
+    scale_by: float = 2.0,
+    post_scale: float = 1.0,
+    method: str = "lanczos",
+    filename_prefix: str = "community_upscale",
+) -> dict[str, Any]:
+    """Native ComfyUI upscale graph: UpscaleModelLoader+ImageUpscaleWithModel or fallback ImageScaleBy."""
+    _validate_reference_filename(image_name)
+    if method not in SAFE_UPSCALE_METHODS:
+        raise ValueError(f"Unsupported upscale method '{method}'. Choose: {', '.join(sorted(SAFE_UPSCALE_METHODS))}")
+    if not 0.25 <= float(scale_by) <= 8.0:
+        raise ValueError("scale_by must be between 0.25 and 8.0.")
+    if not 0.25 <= float(post_scale) <= 4.0:
+        raise ValueError("post_scale must be between 0.25 and 4.0.")
+    if not re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", filename_prefix) or ".." in filename_prefix:
+        raise ValueError("Invalid filename prefix.")
+
+    graph: dict[str, Any] = {"1": _node("LoadImage", image=image_name)}
+    if upscale_model:
+        if any(c in upscale_model for c in "\\:\x00") or upscale_model.startswith("/") or ".." in PurePosixPath(upscale_model).parts or not upscale_model.lower().endswith((".safetensors", ".pth")):
+            raise ValueError("Select a valid upscale model filename (.safetensors or user-installed .pth).")
+        graph["2"] = _node("UpscaleModelLoader", model_name=upscale_model)
+        graph["3"] = _node("ImageUpscaleWithModel", upscale_model=["2", 0], image=["1", 0])
+        if abs(float(post_scale) - 1.0) > 1e-4:
+            graph["4"] = _node("ImageScaleBy", image=["3", 0], upscale_method=method, scale_by=float(post_scale))
+            graph["5"] = _node("SaveImage", images=["4", 0], filename_prefix=filename_prefix)
+        else:
+            graph["4"] = _node("SaveImage", images=["3", 0], filename_prefix=filename_prefix)
+    else:
+        graph["2"] = _node("ImageScaleBy", image=["1", 0], upscale_method=method, scale_by=float(scale_by))
+        graph["3"] = _node("SaveImage", images=["2", 0], filename_prefix=filename_prefix)
     return graph
 
 
@@ -913,6 +1024,8 @@ def list_comfyui_models() -> dict[str, list[str]]:
         "diffusion_models": ("UNETLoader", "unet_name"),
         "gguf_models": ("UnetLoaderGGUF", "unet_name"),
         "loras": ("LoraLoader", "lora_name"),
+        "controlnet": ("ControlNetLoader", "control_net_name"),
+        "upscale_models": ("UpscaleModelLoader", "model_name"),
         "text_encoders": ("CLIPLoader", "clip_name"),
         "vae": ("VAELoader", "vae_name"),
     }
@@ -940,10 +1053,13 @@ def preflight_comfyui_graph(graph: dict[str, Any]) -> dict[str, Any]:
         "UnetLoaderGGUF": ("unet_name",),
         "LoraLoader": ("lora_name",),
         "LoraLoaderModelOnly": ("lora_name",),
+        "ControlNetLoader": ("control_net_name",),
+        "UpscaleModelLoader": ("model_name",),
         "CLIPLoader": ("clip_name",),
         "DualCLIPLoader": ("clip_name1", "clip_name2"),
         "VAELoader": ("vae_name",),
         "LoadImage": ("image",),
+        "LoadImageMask": ("image",),
     }
 
     for node_id, spec in graph.items():
@@ -1159,6 +1275,14 @@ def generate_images(
     anchor_first: bool = False,
     anchor_interval: int = 3,
     loras: list[dict[str, Any] | str] | None = None,
+    controlnet: str | None = None,
+    control_image: str | None = None,
+    control_strength: float = 0.8,
+    control_start: float = 0.0,
+    control_end: float = 1.0,
+    mask_image: str | None = None,
+    mask_channel: str = "red",
+    grow_mask_by: int = 6,
     allow_low_memory: bool = False,
     free_vram_between: bool = True,
     relay_vram: bool = False,
@@ -1218,6 +1342,14 @@ def generate_images(
             init_image=frame_init,
             denoise=use_denoise,
             loras=loras,
+            controlnet=controlnet,
+            control_image=control_image,
+            control_strength=control_strength,
+            control_start=control_start,
+            control_end=control_end,
+            mask_image=mask_image if idx == 0 else None,
+            mask_channel=mask_channel,
+            grow_mask_by=grow_mask_by,
             filename_prefix=f"{filename_prefix}_{idx + 1:03d}" if count > 1 else filename_prefix,
         )
         if run_preflight and idx == 0:
@@ -1316,6 +1448,71 @@ def generate_images(
     return results
 
 
+def run_upscale(
+    image: Path | str,
+    *,
+    upscale_model: str | None = None,
+    scale_by: float = 2.0,
+    post_scale: float = 1.0,
+    method: str = "lanczos",
+    output_path: Path | None = None,
+    preflight_only: bool = False,
+    relay_vram: bool = False,
+    allow_low_memory: bool = False,
+    history: history_store.HistoryStore | None = None,
+) -> dict[str, Any]:
+    """Upscale an image locally via ComfyUI UpscaleModelLoader or ImageScaleBy."""
+    if isinstance(image, Path) or (isinstance(image, str) and Path(image).is_file()):
+        comfy_name = upload_image_to_comfyui(Path(image))
+    else:
+        comfy_name = str(image)
+    graph = upscale_graph(
+        comfy_name,
+        upscale_model=upscale_model,
+        scale_by=scale_by,
+        post_scale=post_scale,
+        method=method,
+    )
+    if preflight_only:
+        return preflight_comfyui_graph(graph)
+    jid = submit(graph, 1500 if upscale_model else 0, allow_low_memory, wait_queue=True, free_vram_before=True, relay_vram=relay_vram)
+    done = wait_for_job(jid)
+    if done["error"] or not done["success"]:
+        raise ValueError(done["error"] or f"Upscale failed (status={done['status']}).")
+    saved = None
+    if output_path is not None and done["files"]:
+        target = output_path.expanduser().resolve()
+        if target.exists():
+            raise FileExistsError(f"Output file already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        finfo = done["files"][0]
+        blob = fetch_comfyui_file(finfo["filename"], finfo.get("subfolder", ""), finfo.get("type", "output"))
+        target.write_bytes(blob)
+        saved = str(target)
+    if history is not None:
+        try:
+            history.record(
+                "upscale",
+                f"Upscale {comfy_name}",
+                model=upscale_model or f"ImageScaleBy:{method}",
+                backend="comfyui-upscale",
+                seconds=done["seconds"],
+                files=done["files"],
+                params={"scale_by": scale_by, "post_scale": post_scale, "method": method},
+            )
+        except Exception:
+            pass
+    return {
+        "prompt_id": jid,
+        "input_image": comfy_name,
+        "upscale_model": upscale_model,
+        "scale_by": scale_by,
+        "seconds": done["seconds"],
+        "files": done["files"],
+        "saved_local": saved,
+    }
+
+
 def coding_config(model: str) -> dict[str, Any]:
     return {
         "model": f"community/{model}",
@@ -1397,6 +1594,63 @@ def service_statuses() -> dict[str, dict[str, Any]]:
     return result
 
 
+def build_doctor_report() -> dict[str, Any]:
+    """Build a complete machine-readable diagnostics and readiness report for v1.0."""
+    profile = hardware.build_profile()
+    executables = {
+        name: bool(shutil.which(name))
+        for name in ("opencode", "ollama", "ffmpeg", "piper", "espeak-ng")
+    }
+    optional_packages = {
+        "pypdf": importlib.util.find_spec("pypdf") is not None,
+        "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
+    }
+    services = service_statuses()
+    models_dir = str(config_store.get_setting("models_dir", env_var="IA_COMFYUI_MODELS", default="") or "")
+    disk = model_registry.check_disk_space(models_dir or None, needed_bytes=0)
+
+    score = 20  # Python 3.11+ core ready
+    if profile.primary_gpu is not None:
+        score += 20
+    if services["ollama"]["reachable"] or services["openai-llm"]["reachable"]:
+        score += 25
+    if services["images"]["reachable"]:
+        score += 25
+    if executables["ffmpeg"] or optional_packages["pypdf"]:
+        score += 10
+
+    next_steps: list[str] = []
+    if not services["ollama"]["reachable"] and not services["openai-llm"]["reachable"]:
+        next_steps.append("Start Ollama (or a loopback OpenAI-compatible server on IA_OPENAI_URL) and pull a model: python community.py models ollama-pull qwen3:4b")
+    if not services["images"]["reachable"]:
+        next_steps.append("Start ComfyUI with optimized GPU flags: python main.py " + " ".join(profile.comfyui_args))
+    if not disk["fits_disk"]:
+        next_steps.append(f"Low free disk space on {disk['probe_path']} ({disk['free_gib']} GiB free).")
+    next_steps.append("Open the local Web Studio: python community.py ui --open")
+
+    return {
+        "version": VERSION,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "hardware": {
+            "tier": profile.tier,
+            "gpu": profile.primary_gpu.name if profile.primary_gpu else "CPU-only",
+            "vendor": profile.primary_gpu.vendor if profile.primary_gpu else "cpu",
+            "vram_mib": profile.primary_gpu.vram_total_mib if profile.primary_gpu else 0,
+            "ram_gib": round(profile.ram_total_mib / 1024, 1),
+            "comfyui_args": list(profile.comfyui_args),
+        },
+        "executables": executables,
+        "optional_packages": optional_packages,
+        "services": services,
+        "disk": disk,
+        "config_path": str(config_store.default_config_path()),
+        "history_db": str(history_store.default_history_db()),
+        "readiness_score": min(100, score),
+        "next_steps": next_steps,
+    }
+
+
 def run_setup_wizard() -> int:
     print(f"=== IA-Local-Community v{VERSION} — Diagnóstico e Guia Rápido / Setup Check ===\n")
     profile = hardware.build_profile()
@@ -1435,15 +1689,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"IA-Local-Community {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("doctor", help="Check optional executables, GPU profile, and loopback services.")
+    doc_cmd = sub.add_parser("doctor", help="Check optional executables, GPU profile, disk space, and loopback services.")
+    doc_cmd.add_argument("--json", action="store_true", help="Emit structured JSON diagnostic report.")
     sub.add_parser("setup", help="Run guided setup check with GPU flags and next steps.")
+
+    cfg_cmd = sub.add_parser("config", help="Manage persistent external user settings (loopback URLs, defaults, language).")
+    cfg_sub = cfg_cmd.add_subparsers(dest="cfg_action", required=True)
+    cfg_sub.add_parser("show", help="Show active settings merged with defaults.")
+    cfg_sub.add_parser("path", help="Print the external config.json path.")
+    cfg_set = cfg_sub.add_parser("set", help="Persist one configuration key=value outside the repo.")
+    cfg_set.add_argument("key")
+    cfg_set.add_argument("value")
+    cfg_unset = cfg_sub.add_parser("unset", help="Reset a single key back to its default.")
+    cfg_unset.add_argument("key")
+    cfg_sub.add_parser("reset", help="Remove saved overrides and restore defaults.")
+    cfg_exp = cfg_sub.add_parser("export", help="Export active configuration to a new external JSON file.")
+    cfg_exp.add_argument("output", type=Path)
+    cfg_imp = cfg_sub.add_parser("import", help="Import and validate configuration from a JSON file.")
+    cfg_imp.add_argument("source", type=Path)
+
+    pre_cmd = sub.add_parser("presets", help="List curated style and quality presets for image generation.")
+    pre_cmd.add_argument("--json", action="store_true")
 
     hw = sub.add_parser("hardware", help="Inspect GPU/VRAM/RAM and recommend multi-vendor optimization flags.")
     hw.add_argument("--json", action="store_true")
     hw.add_argument("--gpu-index", type=int, default=0, help="Select GPU index on multi-GPU systems.")
 
     ui = sub.add_parser("ui", help="Start the local loopback Web Studio (zero external dependencies).")
-    ui.add_argument("--port", type=int, default=8765)
+    ui.add_argument("--port", type=int, default=None)
     ui.add_argument("--open", action="store_true", help="Open the local Web Studio in your default browser.")
 
     sub.add_parser("gui", help="Launch the lightweight desktop Tk helper window.")
@@ -1457,9 +1730,10 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd = sub.add_parser("chat", help="Chat with a local loopback LLM (Ollama or OpenAI-compatible server).")
     chat_cmd.add_argument("prompt")
     chat_cmd.add_argument("--model")
-    chat_cmd.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    chat_cmd.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
     chat_cmd.add_argument("--system", default="")
     chat_cmd.add_argument("--temperature", type=float, default=0.7)
+    chat_cmd.add_argument("--stream", action="store_true", help="Stream tokens live to stdout.")
     chat_cmd.add_argument("--relay-vram", action="store_true", help="Free ComfyUI VRAM before LLM inference.")
     chat_cmd.add_argument("--json", action="store_true")
 
@@ -1468,29 +1742,39 @@ def main(argv: list[str] | None = None) -> int:
     enh_cmd.add_argument("--mode", choices=["image", "video"], default="image")
     enh_cmd.add_argument("--style", default="cinematic")
     enh_cmd.add_argument("--model")
-    enh_cmd.add_argument("--backend", choices=["ollama", "openai"], default="ollama")
+    enh_cmd.add_argument("--backend", choices=["auto", "ollama", "openai"], default="auto")
     enh_cmd.add_argument("--relay-vram", action="store_true")
 
     code = sub.add_parser("code", help="Start OpenCode in the selected project.")
     code.add_argument("project", type=Path)
     code.add_argument("--model", required=True)
 
-    image = sub.add_parser("image", help="Generate single, continuous batch, or anchored chained img2img ComfyUI images.")
+    image = sub.add_parser("image", help="Generate single, continuous batch, ControlNet, inpainted, or chained ComfyUI images.")
     image.add_argument("--checkpoint", default="auto", help="Installed .safetensors filename in ComfyUI (or 'auto').")
     image.add_argument("--prompt", help="Primary image prompt.")
     image.add_argument("--prompts-file", type=Path, help="Optional UTF-8 text file with one prompt per line for continuous generation.")
     image.add_argument("--negative", default="", help="Optional negative prompt.")
+    image.add_argument("--preset", choices=sorted(presets.STYLE_PRESETS), help="Curated creative style preset.")
+    image.add_argument("--quality", choices=sorted(presets.QUALITY_PRESETS), help="Speed/quality preset (fast-draft, balanced, high-detail).")
     image.add_argument("--seed", type=int, default=42)
     image.add_argument("--seed-step", type=int, default=1, help="Seed increment between continuous images.")
     image.add_argument("--size", type=int, choices=[512, 768, 1024], default=512)
     image.add_argument("--width", type=int, help="Custom width (multiple of 8, 256-2048).")
     image.add_argument("--height", type=int, help="Custom height (multiple of 8, 256-2048).")
-    image.add_argument("--steps", type=int, default=20)
-    image.add_argument("--cfg", type=float, default=6.0)
-    image.add_argument("--sampler", default="euler", choices=sorted(SAFE_SAMPLERS))
-    image.add_argument("--scheduler", default="normal", choices=sorted(SAFE_SCHEDULERS))
+    image.add_argument("--steps", type=int, default=None)
+    image.add_argument("--cfg", type=float, default=None)
+    image.add_argument("--sampler", default=None, choices=sorted(SAFE_SAMPLERS))
+    image.add_argument("--scheduler", default=None, choices=sorted(SAFE_SCHEDULERS))
     image.add_argument("--batch-size", type=int, default=1)
     image.add_argument("--lora", action="append", default=[], help="LoRA spec name.safetensors[:strength[:clip_strength]] (repeatable).")
+    image.add_argument("--controlnet", help="Installed ControlNet .safetensors filename in ComfyUI.")
+    image.add_argument("--control-image", help="ComfyUI input image filename guiding ControlNet.")
+    image.add_argument("--upload-control", type=Path, help="Upload a local guide image to ComfyUI for ControlNet.")
+    image.add_argument("--control-strength", type=float, default=0.8)
+    image.add_argument("--mask-image", help="ComfyUI input mask filename for inpainting (requires --init-image/--upload-init).")
+    image.add_argument("--upload-mask", type=Path, help="Upload a local mask image for inpainting.")
+    image.add_argument("--mask-channel", choices=sorted(SAFE_MASK_CHANNELS), default="red")
+    image.add_argument("--grow-mask-by", type=int, default=6)
     image.add_argument("--count", type=int, default=1, help="Generate N images continuously without queue/VRAM collisions.")
     image.add_argument("--chain", action="store_true", help="Img2Img continuity: feed each generated frame into the next frame.")
     image.add_argument("--init-image", help="Existing image filename in ComfyUI input directory for Img2Img.")
@@ -1510,6 +1794,17 @@ def main(argv: list[str] | None = None) -> int:
     image.add_argument("--fps", type=int, default=8, help="FPS when --make-video is enabled.")
     image.add_argument("--preflight", action="store_true", help="Validate ComfyUI nodes and weights before submitting.")
     image.add_argument("--allow-low-memory", action="store_true")
+
+    up_cmd = sub.add_parser("upscale", help="Upscale an image via ComfyUI UpscaleModelLoader or Lanczos ImageScaleBy.")
+    up_cmd.add_argument("image", help="Local image path or ComfyUI input filename.")
+    up_cmd.add_argument("--model", help="Optional installed upscaler in ComfyUI upscale_models/ (.safetensors or .pth).")
+    up_cmd.add_argument("--scale", type=float, default=2.0, help="Scale multiplier when no model is specified (0.25-8.0).")
+    up_cmd.add_argument("--post-scale", type=float, default=1.0, help="Optional final resize factor after model upscale (0.25-4.0).")
+    up_cmd.add_argument("--method", choices=sorted(SAFE_UPSCALE_METHODS), default="lanczos")
+    up_cmd.add_argument("--out", type=Path, help="Save upscaled PNG to a new local path.")
+    up_cmd.add_argument("--preflight-only", action="store_true")
+    up_cmd.add_argument("--relay-vram", action="store_true")
+    up_cmd.add_argument("--allow-low-memory", action="store_true")
 
     flux = sub.add_parser("flux-image", help="Generate images with Flux / SD3.5 GGUF or FP8 via DualCLIPLoader.")
     flux.add_argument("--unet", required=True, help="Flux/SD3.5 diffusion model (.safetensors or .gguf).")
@@ -1613,26 +1908,43 @@ def main(argv: list[str] | None = None) -> int:
     pipe_sub = pipe.add_subparsers(dest="pipe_cmd", required=True)
     p_run = pipe_sub.add_parser("run", help="Run a saved JSON pipeline recipe.")
     p_run.add_argument("recipe", type=Path)
-    p_sb = pipe_sub.add_parser("storyboard-to-video", help="Idea -> LLM storyboard -> Chained Img2Img -> MP4.")
+    p_sb = pipe_sub.add_parser("storyboard-to-video", help="Idea -> LLM storyboard -> Chained Img2Img -> MP4 (+ optional narration).")
     p_sb.add_argument("idea")
     p_sb.add_argument("--checkpoint", default="auto")
     p_sb.add_argument("--frames", type=int, default=4)
     p_sb.add_argument("--style", default="cinematic")
     p_sb.add_argument("--llm-model")
-    p_sb.add_argument("--llm-backend", choices=["ollama", "openai"], default="ollama")
+    p_sb.add_argument("--llm-backend", choices=["auto", "ollama", "openai"], default="auto")
+    p_sb.add_argument("--narrate", help="Optional narration text synthesized locally and muxed if ffmpeg is available.")
+    p_sb.add_argument("--narration-engine", choices=["auto", "piper", "espeak", "sapi"], default="auto")
+    p_sb.add_argument("--voice-model", type=Path)
+    p_sb.add_argument("--output-dir", type=Path)
     p_sb.add_argument("--allow-low-memory", action="store_true")
     p_as = pipe_sub.add_parser("audio-to-summary", help="Audio/Video -> Whisper transcript -> LLM summary + chapters.")
     p_as.add_argument("audio", type=Path)
     p_as.add_argument("--whisper-model", default="small")
     p_as.add_argument("--language")
     p_as.add_argument("--llm-model")
-    p_as.add_argument("--llm-backend", choices=["ollama", "openai"], default="ollama")
+    p_as.add_argument("--llm-backend", choices=["auto", "ollama", "openai"], default="auto")
+    p_up = pipe_sub.add_parser("upscale-batch", help="Upscale multiple local images via ComfyUI.")
+    p_up.add_argument("images", nargs="+", type=Path)
+    p_up.add_argument("--model")
+    p_up.add_argument("--scale", type=float, default=2.0)
+    p_up.add_argument("--method", choices=sorted(SAFE_UPSCALE_METHODS), default="lanczos")
+    p_up.add_argument("--output-dir", type=Path)
+    p_up.add_argument("--allow-low-memory", action="store_true")
 
-    hist = sub.add_parser("history", help="Inspect or manage persistent local SQLite generation history.")
-    hist.add_argument("action", choices=["list", "stats", "delete"])
-    hist.add_argument("--kind", choices=["image", "video", "flux", "workflow"])
+    hist = sub.add_parser("history", help="Inspect, tag, favorite, export, or manage persistent local SQLite history.")
+    hist.add_argument("action", choices=["list", "stats", "favorite", "unfavorite", "tag", "export", "delete"])
+    hist.add_argument("--kind", choices=["image", "video", "flux", "workflow", "upscale"])
     hist.add_argument("--query")
+    hist.add_argument("--tag", help="Filter entries by tag (for list).")
+    hist.add_argument("--tags", help="Comma-separated tags to set (for tag action).")
+    hist.add_argument("--notes", help="Optional note text (for tag action).")
+    hist.add_argument("--favorites", action="store_true", help="Filter only favorite entries.")
     hist.add_argument("--id", type=int)
+    hist.add_argument("--format", choices=["json", "csv"], default="json")
+    hist.add_argument("--out", type=Path, help="Output file path for export (must be outside repo).")
     hist.add_argument("--limit", type=int, default=20)
     hist.add_argument("--json", action="store_true")
 
@@ -1651,17 +1963,49 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
-            for executable in ("opencode", "ollama", "ffmpeg", "piper"):
-                print(f"{executable}: {'OK' if shutil.which(executable) else 'optional / missing'}")
-            profile = hardware.build_profile()
-            gpu_label = profile.primary_gpu.name if profile.primary_gpu else "CPU-only"
-            print(f"hardware: {profile.tier} ({gpu_label}, RAM {profile.ram_total_mib / 1024:.1f} GiB)")
-            for service, (_, _, path) in ENDPOINTS.items():
-                try:
-                    request(service, path, timeout=3)
-                    print(f"{service}: reachable")
-                except (OSError, ValueError):
-                    print(f"{service}: unavailable")
+            report = build_doctor_report()
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return 0
+            print(f"IA-Local-Community v{report['version']} (Python {report['python']} / {report['platform']})")
+            for exe, ok in report["executables"].items():
+                print(f"{exe}: {'OK' if ok else 'optional / missing'}")
+            hw_info = report["hardware"]
+            print(f"hardware: {hw_info['tier']} ({hw_info['gpu']}, RAM {hw_info['ram_gib']} GiB)")
+            print(f"disk: {report['disk']['free_gib']} GiB free / {report['disk']['total_gib']} GiB total ({report['disk']['probe_path']})")
+            for service, info in report["services"].items():
+                print(f"{service}: {'reachable' if info['reachable'] else 'unavailable'} ({info['url']})")
+            print(f"readiness: {report['readiness_score']}/100")
+        elif args.command == "config":
+            if args.cfg_action == "path":
+                print(config_store.default_config_path())
+            elif args.cfg_action == "show":
+                print(json.dumps({"path": str(config_store.default_config_path()), "settings": config_store.load_config()}, indent=2, ensure_ascii=False))
+            elif args.cfg_action == "set":
+                updated = config_store.set_setting(args.key, args.value)
+                print(json.dumps({"key": args.key, "value": updated[args.key], "path": str(config_store.default_config_path())}, indent=2, ensure_ascii=False))
+            elif args.cfg_action == "unset":
+                updated = config_store.unset_setting(args.key)
+                print(json.dumps({"key": args.key, "value": updated[args.key]}, indent=2, ensure_ascii=False))
+            elif args.cfg_action == "reset":
+                print(json.dumps({"reset": True, "settings": config_store.reset_config()}, indent=2, ensure_ascii=False))
+            elif args.cfg_action == "export":
+                saved = config_store.export_config(args.output)
+                print(json.dumps({"exported": str(saved)}, indent=2, ensure_ascii=False))
+            else:
+                loaded = config_store.import_config(args.source)
+                print(json.dumps({"imported": True, "settings": loaded}, indent=2, ensure_ascii=False))
+        elif args.command == "presets":
+            catalog = presets.list_presets()
+            if args.json:
+                print(json.dumps(catalog, indent=2, ensure_ascii=False))
+            else:
+                print("=== Style Presets ===")
+                for item in catalog["styles"]:
+                    print(f"  {item['id']:18} | {item['name_pt']} / {item['name_en']} (steps={item['steps']}, cfg={item['cfg']})")
+                print("=== Quality Presets ===")
+                for item in catalog["qualities"]:
+                    print(f"  {item['id']:18} | {item['name_pt']} / {item['name_en']} (steps={item['steps']}, cfg={item['cfg']})")
         elif args.command == "setup":
             return run_setup_wizard()
         elif args.command == "hardware":
@@ -1671,7 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
             return hardware.main(hw_argv)
         elif args.command == "ui":
             import web_ui
-            cli_args = ["--port", str(args.port)]
+            port = args.port if args.port is not None else int(config_store.get_setting("web_port", default=8765))
+            cli_args = ["--port", str(port)]
             if args.open:
                 cli_args.append("--open")
             return web_ui.main(cli_args)
@@ -1687,8 +2032,14 @@ def main(argv: list[str] | None = None) -> int:
             msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [
                 {"role": "user", "content": args.prompt}
             ]
-            out = llm_client.chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram)
-            print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["content"])
+            if args.stream and not args.json:
+                for chunk in llm_client.stream_chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram):
+                    if chunk.get("delta"):
+                        print(chunk["delta"], end="", flush=True)
+                print()
+            else:
+                out = llm_client.chat(msgs, model=args.model, backend=args.backend, temperature=args.temperature, relay_vram=args.relay_vram)
+                print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["content"])
         elif args.command == "enhance-prompt":
             out = llm_client.enhance_prompt(
                 args.idea, mode=args.mode, style=args.style, model=args.model, backend=args.backend, relay_vram=args.relay_vram,
@@ -1711,7 +2062,44 @@ def main(argv: list[str] | None = None) -> int:
             init_name = args.init_image
             if args.upload_init:
                 init_name = upload_image_to_comfyui(args.upload_init)
-            tiled_vae = args.tiled_vae or (bool(profile.image_defaults["tiled_vae"]) if args.auto_gpu and profile else False)
+            ctrl_name = args.control_image
+            if args.upload_control:
+                ctrl_name = upload_image_to_comfyui(args.upload_control)
+            mask_name = args.mask_image
+            if args.upload_mask:
+                mask_name = upload_image_to_comfyui(args.upload_mask)
+
+            if args.preset or args.quality:
+                styled = [
+                    presets.apply_preset(
+                        p,
+                        args.negative,
+                        style=args.preset,
+                        quality=args.quality,
+                        steps=args.steps,
+                        cfg=args.cfg,
+                        sampler=args.sampler,
+                        scheduler=args.scheduler,
+                        tiled_vae=args.tiled_vae or None,
+                    )
+                    for p in prompts
+                ]
+                prompts = [s["prompt"] for s in styled]
+                negative = styled[0]["negative"]
+                steps = styled[0]["steps"]
+                cfg = styled[0]["cfg"]
+                sampler = styled[0]["sampler"]
+                scheduler = styled[0]["scheduler"]
+                preset_tiled = styled[0]["tiled_vae"]
+            else:
+                negative = args.negative
+                steps = args.steps if args.steps is not None else 20
+                cfg = args.cfg if args.cfg is not None else 6.0
+                sampler = args.sampler or "euler"
+                scheduler = args.scheduler or "normal"
+                preset_tiled = False
+
+            tiled_vae = args.tiled_vae or preset_tiled or (bool(profile.image_defaults["tiled_vae"]) if args.auto_gpu and profile else False)
             free_vram = args.free_vram or bool(args.auto_gpu)
             width = args.width or (profile.image_defaults["width"] if args.auto_gpu and profile else args.size)
             height = args.height or (profile.image_defaults["height"] if args.auto_gpu and profile else args.size)
@@ -1726,15 +2114,19 @@ def main(argv: list[str] | None = None) -> int:
                 and not args.preflight
                 and not args.auto_gpu
                 and not args.lora
+                and not args.preset
+                and not args.quality
+                and not args.controlnet
+                and not mask_name
                 and not args.relay_vram
                 and init_name is None
                 and args.width is None
                 and args.height is None
-                and not args.negative
-                and args.steps == 20
-                and args.cfg == 6.0
-                and args.sampler == "euler"
-                and args.scheduler == "normal"
+                and not negative
+                and steps == 20
+                and cfg == 6.0
+                and sampler == "euler"
+                and scheduler == "normal"
                 and args.batch_size == 1
                 and not tiled_vae
             ):
@@ -1758,11 +2150,11 @@ def main(argv: list[str] | None = None) -> int:
                 seed_step=args.seed_step,
                 width=width,
                 height=height,
-                negative=args.negative,
-                steps=args.steps,
-                cfg=args.cfg,
-                sampler=args.sampler,
-                scheduler=args.scheduler,
+                negative=negative,
+                steps=steps,
+                cfg=cfg,
+                sampler=sampler,
+                scheduler=scheduler,
                 batch_size=args.batch_size,
                 tiled_vae=tiled_vae,
                 init_image=init_name,
@@ -1772,6 +2164,12 @@ def main(argv: list[str] | None = None) -> int:
                 anchor_first=args.anchor_first,
                 anchor_interval=args.anchor_interval,
                 loras=args.lora,
+                controlnet=args.controlnet,
+                control_image=ctrl_name,
+                control_strength=args.control_strength,
+                mask_image=mask_name,
+                mask_channel=args.mask_channel,
+                grow_mask_by=args.grow_mask_by,
                 allow_low_memory=args.allow_low_memory,
                 free_vram_between=free_vram or count > 1,
                 relay_vram=args.relay_vram,
@@ -1796,6 +2194,21 @@ def main(argv: list[str] | None = None) -> int:
             if video_info is not None:
                 output["video"] = {"prompt_id": video_info["prompt_id"], "files": video_info["files"], "seconds": video_info["seconds"]}
             print(json.dumps(output, indent=2, ensure_ascii=False))
+        elif args.command == "upscale":
+            res = run_upscale(
+                args.image,
+                upscale_model=args.model,
+                scale_by=args.scale,
+                post_scale=args.post_scale,
+                method=args.method,
+                output_path=args.out,
+                preflight_only=args.preflight_only,
+                relay_vram=args.relay_vram,
+                allow_low_memory=args.allow_low_memory,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            if args.preflight_only:
+                return 0 if res.get("ok") else 1
         elif args.command == "flux-image":
             graph = flux_image_graph(
                 args.unet,
@@ -2048,6 +2461,19 @@ def main(argv: list[str] | None = None) -> int:
                     style=args.style,
                     llm_model=args.llm_model,
                     llm_backend=args.llm_backend,
+                    narration_text=args.narrate,
+                    narration_engine=args.narration_engine,
+                    voice_model=args.voice_model,
+                    output_dir=args.output_dir,
+                    allow_low_memory=args.allow_low_memory,
+                )
+            elif args.pipe_cmd == "upscale-batch":
+                out = pipelines.run_upscale_batch(
+                    args.images,
+                    upscale_model=args.model,
+                    scale_by=args.scale,
+                    method=args.method,
+                    output_dir=args.output_dir,
                     allow_low_memory=args.allow_low_memory,
                 )
             else:
@@ -2063,17 +2489,35 @@ def main(argv: list[str] | None = None) -> int:
             store = history_store.HistoryStore()
             if args.action == "stats":
                 print(json.dumps(store.stats(), indent=2, ensure_ascii=False))
+            elif args.action in {"favorite", "unfavorite"}:
+                if args.id is None:
+                    raise ValueError("Provide --id to toggle favorite.")
+                print(json.dumps({"updated": store.set_favorite(args.id, args.action == "favorite")}))
+            elif args.action == "tag":
+                if args.id is None:
+                    raise ValueError("Provide --id to update tags.")
+                print(json.dumps({"updated": store.update_tags(args.id, args.tags or "", notes=args.notes)}))
+            elif args.action == "export":
+                if args.out is None:
+                    raise ValueError("Provide --out <path> for history export.")
+                saved = (
+                    store.export_csv(args.out, kind=args.kind, favorites_only=args.favorites)
+                    if args.format == "csv"
+                    else store.export_json(args.out, kind=args.kind, favorites_only=args.favorites)
+                )
+                print(json.dumps({"exported": str(saved), "format": args.format}, indent=2, ensure_ascii=False))
             elif args.action == "delete":
                 if args.id is None:
                     raise ValueError("Provide --id to delete a history entry.")
                 print(json.dumps({"deleted": store.delete_entry(args.id)}))
             else:
-                entries = store.list_entries(kind=args.kind, query=args.query, limit=args.limit)
+                entries = store.list_entries(kind=args.kind, query=args.query, favorites_only=args.favorites, tag=args.tag, limit=args.limit)
                 if args.json:
                     print(json.dumps(entries, indent=2, ensure_ascii=False))
                 else:
                     for item in entries:
-                        print(f"#{item['id']} [{item['kind']}] seed={item['seed']} {item['model']} | {item['prompt'][:60]}")
+                        star = "*" if item["favorite"] else " "
+                        print(f"{star} #{item['id']} [{item['kind']}] seed={item['seed']} {item['model']} | {item['prompt'][:60]}")
         elif args.command == "pdf-merge":
             merge_pdf(args.output, args.inputs)
         elif args.command == "automation":

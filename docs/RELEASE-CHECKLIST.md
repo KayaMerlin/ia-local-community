@@ -1,23 +1,15 @@
-# v0.1.0 — readiness checklist
+# v1.0.0 — Readiness Checklist
 
-## Complete in the local candidate
+## Complete in the `v1.0.0` release
 
-- Portability: independent tree, external model stores, no project credentials, no imported Git history.
-- Reproducibility: hash locks for PDF, transcription, measurement and voice. Independent clean Windows installs confirmed for these dependency sets.
-- Tests: unit suite, synthetic PDF merge, exact normalized CPU transcription on a clear fixture, CPU fallback after an explicit CUDA failure, actual OpenCode read over isolated Ollama, actual ComfyUI SD 1.5 FP16 CUDA generation, Tk widget construction.
-- Dependency review: read exact wheel notices for the 14 previously incomplete registry entries. Voice lock advisories are documented and narration is held outside the stable path. The release contains source only.
-- Fresh install: the corrected community SD 1.5 FP16 installer downloaded into an empty model store and passed an independent checksum verification.
-- Governance: contribution rules, security reporting guidance, change log, roadmap, bilingual readmes, pinned Actions workflow.
+- **Portability & Packaging:** independent source tree, external config (`config_store.py`) and history/model stores, zero project credentials, optional `setup.py` console entry points (`ia-local`, `ia-local-ui`) with zero mandatory external dependencies.
+- **Reproducibility:** hash-locked optional dependency files (`locks/pdf.txt`, `locks/stt.txt`, `locks/bench.txt`, `locks/voice.txt`) and commit-pinned SHA-256 model packs (`modelpacks.json`, strictly `.safetensors` and `.gguf`).
+- **Automated Verification:** 100+ unit and loopback integration tests (`unittest`), synthetic PDF merge, exact normalized CPU transcription fixture, CPU fallback after explicit CUDA failure, live loopback RFC 6455 WebSocket & SSE/NDJSON streaming tests, SQLite v0.3.0→v1.0.0 schema migration test, headless Web Studio (`web_ui.py --validate-ui`) and Tk helper (`demo_gui.py --validate-ui`) checks.
+- **Security & Governance:** strict loopback-only URL validation, per-session CSRF token (`X-Community-Token`), secret-key write refusal in `config_store.py`, no-overwrite output guards, MIT license for original code/docs, third-party notices in [THIRD-PARTY.md](../THIRD-PARTY.md), SemVer contract in [STABILITY.md](STABILITY.md), and source-only `audit_release.py` (0 findings).
+- **Voice Advisory Hold Maintained:** legacy Chatterbox (`narrate`) remains paused per [SECURITY.md](../SECURITY.md); advisory-free optional local narration is provided separately via `speak` (Piper ONNX / `espeak-ng` / Windows SAPI).
+- **CI Matrix:** pinned GitHub Actions workflow validating `windows-latest` and `ubuntu-latest` on Python `3.11` and `3.12`.
 
-## Before publishing
+## Ongoing Post-1.0 Community Validation
 
-- MIT approved for original project code and documentation. Preserve the copyright notice and third-party credits.
-- Keep native wheels and installers out of distribution. A bundled binary release would need a separate exact-component review and notices.
-- Review the staged release tree alongside secret scanning and Windows metadata checks. Keep raw measurements, model caches and machine-specific paths outside release artifacts.
-- Validate the Windows/Linux CI matrix on the destination repository after it exists. Review permissions and private reporting settings before granting contributors access.
-- Make support claims only for measured integrations. The [integration matrix](INTEGRATIONS.md) separates the validated paths from the optional ones.
-- Obtain the maintainer's publication authorization and leave PR creation to the maintainer.
-
-## GUI evaluation
-
-The independent Tk prototype provides a module list and command preview. A CLI-first release keeps dependency footprint small and makes model downloads and side effects visible. Tk is available on Windows with the standard Python installer and may require a distro package on Linux. Future work can validate English localization, keyboard and screen-reader use, visual scaling and status updates before adding process controls.
+- Expand live hardware measurements across AMD ROCm/DirectML, Intel Arc XPU, Apple Silicon MPS, and 4–6 GB GPUs in [VALIDATION.md](VALIDATION.md) and [INTEGRATIONS.md](INTEGRATIONS.md).
+- Keep binary wheels, CUDA drivers, and model weights excluded from source releases unless separately reviewed for license/redistribution obligations.

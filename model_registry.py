@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
+import config_store
 import hardware
 import modelpacks
 
@@ -163,7 +164,8 @@ OLLAMA_CATALOG: list[dict[str, Any]] = [
 
 
 def ollama_endpoint() -> str:
-    url = os.environ.get("IA_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    raw = os.environ.get("IA_OLLAMA_URL", "").strip()
+    url = (raw or str(config_store.get_setting("ollama_url", default="http://127.0.0.1:11434"))).rstrip("/")
     parsed = urlsplit(url)
     if (
         parsed.scheme != "http"
@@ -284,12 +286,41 @@ def _hf_get_json(path_and_query: str, timeout: int = 20) -> Any:
         raise ValueError(f"Hugging Face API HTTP {exc.code}: {body or exc.reason}.{hint}") from exc
 
 
+def check_disk_space(target_dir: Path | str | None, needed_bytes: int = 0) -> dict[str, Any]:
+    """Inspect free disk space on the target store before large model downloads."""
+    raw = str(target_dir or "").strip()
+    candidate = Path(raw).expanduser() if raw else Path.cwd()
+    probe = candidate
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    reserve = modelpacks.RESERVE
+    required_total = max(0, int(needed_bytes)) + reserve
+    return {
+        "path": str(candidate),
+        "probe_path": str(probe),
+        "total_bytes": usage.total,
+        "free_bytes": usage.free,
+        "total_gib": round(usage.total / 1024**3, 2),
+        "free_gib": round(usage.free / 1024**3, 2),
+        "needed_bytes": max(0, int(needed_bytes)),
+        "needed_gib": round(max(0, int(needed_bytes)) / 1024**3, 2),
+        "reserve_gib": round(reserve / 1024**3, 2),
+        "fits_disk": usage.free >= required_total,
+    }
+
+
 def infer_comfyui_category(rfilename: str, tags: list[str] | None = None) -> str:
     lowered = rfilename.casefold()
+    name = PurePosixPath(lowered).name
     tag_set = {t.casefold() for t in (tags or [])}
-    if "/vae/" in f"/{lowered}" or "vae" in PurePosixPath(lowered).name:
+    if "/controlnet/" in f"/{lowered}" or "controlnet" in name or name.startswith("control_") or "controlnet" in tag_set:
+        return "controlnet"
+    if "/upscale" in f"/{lowered}" or any(k in name for k in ("upscale", "esrgan", "ultrasharp", "swinir", "4x-")):
+        return "upscale_models"
+    if "/vae/" in f"/{lowered}" or "vae" in name:
         return "vae"
-    if "/lora" in f"/{lowered}" or "lora" in PurePosixPath(lowered).name or "lora" in tag_set:
+    if "/lora" in f"/{lowered}" or "lora" in name or "lora" in tag_set:
         return "loras"
     if any(k in lowered for k in ("text_encoder", "clip", "t5xxl", "umt5", "qwen3vl", "gemma")):
         return "text_encoders"

@@ -250,10 +250,43 @@ python community.py workflow meu_fluxo_api.json --set 2.text="Novo prompt" --rel
   python community.py speak "Olá, narração gerada localmente." --output narracao.wav --engine auto
   python community.py speak "Narração com vídeo" --output voz.wav --mux-video clipe.mp4 --mux-output final.mp4
   ```
-- **Histórico Persistente (SQLite fora do repositório, configurável com `IA_HISTORY_DB`):**
+- **Histórico Persistente v1.0 (SQLite fora do repositório, favoritos, tags e exportação JSON/CSV):**
   ```text
-  python community.py history list
-  python community.py history stats
+  python community.py history list --favorites
+  python community.py history favorite --id 1
+  python community.py history tag --id 1 --tags "cinema,hero" --notes "seed aprovada"
+  python community.py history export --format csv --out ./historico.csv
+  ```
+
+### 6.6 Novidades da v1.0.0: Configuração Persistente, Presets, Streaming, ControlNet, Inpainting e Upscale
+- **Perfil persistente seguro (fora do repo, sem gravar segredos):**
+  ```text
+  python community.py config show
+  python community.py config set comfyui_url http://127.0.0.1:8188
+  python community.py config set language pt-BR
+  python community.py config export ./backup-config.json
+  ```
+- **Presets criativos e de qualidade (`--preset` e `--quality`):**
+  ```text
+  python community.py presets
+  python community.py image --checkpoint auto --preset cinematic --quality balanced --prompt "Barco de papel na chuva" --wait
+  ```
+- **Chat local com streaming ao vivo (`--stream` e `--backend auto`):**
+  ```text
+  python community.py chat "Explique quantização GGUF em 3 tópicos" --stream --relay-vram
+  ```
+- **ControlNet, Inpainting (máscara) e Upscale 2x/4x:**
+  ```text
+  python modelpacks.py install sd15-controlnet-canny --store PASTA_MODELOS --accept-license --allow-experimental
+  python community.py image --checkpoint auto --prompt "Barco de papel" --controlnet control_v11p_sd15_canny_fp16.safetensors --upload-control borda.png --wait
+  python community.py image --checkpoint auto --prompt "Barco dourado" --upload-init foto.png --upload-mask mascara.png --denoise 0.75 --wait
+  python community.py upscale ./imagem.png --scale 2.0 --out ./imagem_2x.png
+  ```
+- **Diagnóstico estruturado JSON e instalação global opcional (`ia-local` / `ia-local-ui`):**
+  ```text
+  python community.py doctor --json
+  python -m pip install -e . --no-build-isolation
+  ia-local ui --open
   ```
 
 ---
